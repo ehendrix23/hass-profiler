@@ -29,24 +29,46 @@ def synthetic_allocator():
 
 
 class NativeProfilerTests(unittest.TestCase):
+    def test_preexisting_shared_payload_and_heap_pressure_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            cancel = threading.Event()
+            roots = {"alpha": [{"private": bytearray(16 * 1024 * 1024)}], "beta": [{}]}
+            roots["alpha"][0]["shared"] = roots["beta"][0]["shared"] = bytearray(8 * 1024 * 1024)
+            baseline = healthy()
+            # Do not replace third-party Heapy internals: hpy.heap() performs
+            # its own first-use initialization and garbage collection. The
+            # automatic path is separately tested never to invoke Heapy.
+            with patch.object(profiler, "memory_headroom", return_value=baseline):
+                census = profiler.heap_census(lambda: (roots, True), baseline, cancel)
+                self.assertEqual(census["method"], "heapy_absolute_heap")
+                self.assertGreaterEqual(census["heap_bytes"], 24 * 1024 * 1024)
+                self.assertGreaterEqual(census["root_dominated_bytes"]["alpha"], 16 * 1024 * 1024)
+                self.assertLess(census["root_dominated_bytes"]["alpha"], 24 * 1024 * 1024)
+                self.assertLess(census["root_dominated_bytes"]["beta"], 1024 * 1024)
+                self.assertEqual(census["process_minus_heap_bytes"], census["process_bytes"]-census["heap_bytes"])
+            high = {**baseline, "rss_kib": 2700 * 1024}
+            with patch("guppy.hpy", side_effect=AssertionError("unsafe heap scan")):
+                self.assertEqual(profiler.heap_census(lambda: (roots, True), high, cancel)["status"], "skipped_headroom")
+
     def test_native_trace_retained_allocations(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(profiler, "memory_headroom", side_effect=healthy):
             retained = []
             result = []
+            ready = threading.Event()
             thread = threading.Thread(target=lambda: result.append(
-                profiler.capture_profile(5, False, Path(tmp), threading.Event())))
+                profiler.capture_profile(5, False, Path(tmp), threading.Event(),
+                                         on_checkpoint=lambda _: ready.set())))
             thread.start()
             try:
-                deadline = time.monotonic() + 2
-                while not profiler.tracemalloc.is_tracing() and time.monotonic() < deadline:
-                    time.sleep(.01)
-                self.assertTrue(profiler.tracemalloc.is_tracing())
+                self.assertTrue(ready.wait(3))
                 retained.append(synthetic_allocator()())
             finally:
-                thread.join(10)
+                thread.join(15)
             self.assertFalse(thread.is_alive())
             p = result[0]
             self.assertEqual(p["status"], "complete")
+            self.assertEqual(p["engine"], "memray")
             self.assertTrue(p["trace_stopped"])
             row = next(x for x in p["allocation"]["integrations"] if x["integration"] == "example")
             self.assertGreaterEqual(row["bytes"], len(retained[0]))
@@ -98,40 +120,63 @@ class TestNativeRuntime(unittest.TestCase):
             self.assertIn('rising_high_core',det.flags)
 
     def test_real_automatic_capture_through_native_runtime(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(profiler, "memory_headroom", side_effect=healthy):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(profiler, "memory_headroom", side_effect=healthy), \
+             patch("custom_components.hass_profiler.runtime.AUTO_SECONDS", 5):
             path = Path(tmp)
             runtime = Runtime(path, Settings(profile_seconds=5))
             now = time.time()
             retained = []
             try:
-                runtime.observe(self.sample(now-15), now-15)
-                future = runtime.observe(self.sample(now, 1960), now)
+                future = runtime.observe(self.sample(now-15), now-15)
                 self.assertIsNotNone(future)
-                deadline = time.monotonic() + 2
-                while not profiler.tracemalloc.is_tracing() and time.monotonic() < deadline:
+                deadline = time.monotonic() + 3
+                while not runtime.status()["profile_last"].get("raw_file") and time.monotonic() < deadline:
                     time.sleep(.01)
-                self.assertTrue(profiler.tracemalloc.is_tracing())
+                self.assertTrue(runtime.status()["profile_last"].get("raw_file"))
                 retained.append(synthetic_allocator()())
-                result = future.result(timeout=12)
+                self.assertIsNone(runtime.observe(self.sample(now, 1960), now))
+                result = future.result(timeout=20)
                 self.assertEqual(result["status"], "complete")
                 p = json.loads((path/result["file"]).read_text())
                 self.assertEqual(p, result)
                 self.assertGreaterEqual(next(x["bytes"] for x in p["allocation"]["integrations"] if x["integration"]=="example"), 524288)
+                self.assertIsNone(p["census"])
+                self.assertTrue(p["incident"])
                 control = json.loads((path/"profile-control.json").read_text())
                 self.assertEqual(control["last"]["file"], p["file"])
-                self.assertEqual(control["last"]["status"], "complete")
                 rows = [json.loads(line) for f in path.glob("incident-*.jsonl") for line in f.read_text().splitlines()]
-                self.assertTrue(any(row["type"]=="profile_start" and "rapid_60s" in row["reasons"] for row in rows))
+                self.assertTrue(any(row["type"]=="profile_incident" and "rapid_60s" in row["reasons"] and row["raw_file"]==p["raw_file"] for row in rows))
                 self.assertTrue(any(row["type"]=="profile_result" and row["file"]==p["file"] for row in rows))
-                self.assertIsNone(runtime.observe(self.sample(now+15, 2080), now+15))
+                manual = runtime.request_manual(5, False)
+                runtime.stop()
+                manual.result(timeout=15)
             finally:
                 runtime.stop()
             restarted = Runtime(path, Settings(profile_seconds=5))
             try:
-                self.assertEqual(restarted.status()["profile_last"]["file"], p["file"])
                 self.assertEqual(restarted.request_manual(5,False).result()["status"], "cooldown")
             finally:
                 restarted.stop()
+
+    def test_sustained_high_memory_reprofiles_at_safe_opportunity(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(profiler, "memory_headroom", side_effect=healthy), \
+             patch("custom_components.hass_profiler.runtime.AUTO_SECONDS", 5):
+            path = Path(tmp)
+            r = Runtime(path, Settings(profile_seconds=5))
+            t = time.time() - 360
+            try:
+                first = r.observe(self.sample(t, 2600), t)
+                self.assertIsNotNone(first)
+                self.assertEqual(first.result(timeout=20)["status"], "complete")
+                for delta in range(15, 301, 15):
+                    self.assertIsNone(r.observe(self.sample(t + delta, 2600, 800), t + delta))
+                second = r.observe(self.sample(t + 315, 2600), t + 315)
+                self.assertIsNotNone(second)
+                self.assertEqual(second.result(timeout=20)["status"], "complete")
+                rows = [json.loads(line) for f in path.glob("incident-*.jsonl") for line in f.read_text().splitlines()]
+                self.assertTrue(any(x["type"] == "profile_skip" and x["reason"] == "insufficient_headroom" for x in rows))
+            finally:
+                r.stop()
 
     def test_disabled_unsafe_stale_and_unload(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -147,7 +192,7 @@ class TestNativeRuntime(unittest.TestCase):
             r = Runtime(path, Settings(profile_seconds=5))
             try:
                 t=time.time()
-                r.observe(self.sample(t-15),t-15)
+                self.assertIsNone(r.observe(self.sample(t-15, 1800, 800),t-15))
                 self.assertIsNone(r.observe(self.sample(t, 2000, 800),t))
                 self.assertIsNone(r.observe(self.sample(t-120, 2600),t))
             finally:

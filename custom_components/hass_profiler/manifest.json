@@ -9,7 +9,7 @@
   "integration_type": "system",
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/ehendrix23/hass-profiler/issues",
-  "requirements": [],
+  "requirements": ["memray==1.21.0", "guppy3==3.1.7"],
   "single_config_entry": true,
-  "version": "0.3.1"
+  "version": "0.4.0"
 }

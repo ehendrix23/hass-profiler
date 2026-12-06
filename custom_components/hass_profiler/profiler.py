@@ -1,37 +1,42 @@
-"""Bounded native in-process CPython allocation capture. No Pyscript dependency."""
-import gc
+"""Bounded Memray allocation recording and manual Heapy census inside Core."""
+from __future__ import annotations
+
+from collections import Counter
 import json
 import os
-import pathlib
+from pathlib import Path
 import re
+import shutil
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 import tracemalloc
 
+from .memray_analysis import integration_owner
 from .telemetry import memory_headroom
 
 CAPTURE_LOCK = threading.Lock()
-PROFILE_VERSION = "0.3.1"
+PROFILE_VERSION = "0.4.0"
 MIB = 1024 * 1024
-MAX_TRACER_BYTES = 48 * MIB
-MAX_TRACED_BYTES = 128 * MIB
-MAX_CENSUS_SECONDS = 4.0
-MAX_CENSUS_OBJECTS = 4000000
 MAX_REPORT_BYTES = 65536
 MAX_PROFILES = 64
 REPORT_RETENTION = 30 * 86400
 MAX_PROFILE_TOTAL = MAX_PROFILES * MAX_REPORT_BYTES
 REPORT_NAME = re.compile(r"core-profile-[0-9]{1,24}\.json")
 REPORT_TEMP_NAME = re.compile(r"\.core-profile-[0-9]{1,24}\.json\.tmp")
+RAW_NAME = re.compile(r"capture-[0-9]{1,24}\.bin")
+META_NAME = re.compile(r"capture-[0-9]{1,24}\.json")
+MAX_RAW_BYTES = 64 * MIB
+RAW_STOP_BYTES = 48 * MIB
+MAX_RAW_TOTAL = 256 * MIB
+MAX_RAW_FILES = 8
+ANALYSIS_SECONDS = 15
+HEAP_SECONDS = 5.0
+MAX_HEAP_ROOT_DOMAINS = 8
+MAX_HEAP_OBJECTS_FOR_PARTITION = 3000000
 
-def integration_owner(filename):
-    normalized = filename.replace("\\", "/")
-    for marker, prefix in (("/homeassistant/components/", ""), ("/custom_components/", "custom:")):
-        if marker in normalized:
-            domain = normalized.split(marker, 1)[1].split("/", 1)[0]
-            if re.fullmatch(r"[a-z][a-z0-9_]{0,63}", domain):
-                return prefix + domain
-    return None
 
 def class_owner(module):
     if not isinstance(module, str):
@@ -48,10 +53,12 @@ def class_owner(module):
         return prefix + domain
     return None
 
+
 def can_start(headroom):
     return (headroom["available_kib"] >= 1800 * 1024
             and headroom["swap_free_kib"] >= 800 * 1024
             and 0 < headroom["rss_kib"] < 2800 * 1024)
+
 
 def can_continue(headroom, baseline):
     return (headroom["available_kib"] >= 1200 * 1024
@@ -59,93 +66,282 @@ def can_continue(headroom, baseline):
             and headroom["rss_kib"] < 3000 * 1024
             and headroom["rss_kib"] - baseline["rss_kib"] <= 220 * 1024)
 
-def direct_instance_census(cancel=None):
-    """Shallow size of GC-tracked instances of integration-defined classes only.
 
-    Not transitive retained size; excludes untracked objects, builtins owned by
-    an integration, allocator overhead and native buffers. No custom sizeof.
+def can_heap(headroom):
+    return (can_start(headroom) and headroom["available_kib"] >= 2200 * 1024
+            and headroom["rss_kib"] < 2200 * 1024)
+
+
+def heap_census(root_provider, baseline, cancel):
+    """Heapy absolute heap + limited selected-root dominators, not process RSS.
+
+    Heapy runs native traversal which cannot be cooperatively interrupted inside
+    a call. This function is only for explicitly requested, healthy diagnostics.
+    It never scans gc.get_objects or calls an integration's __sizeof__ itself.
     """
-    started = time.monotonic()
-    if not can_start(memory_headroom()):
-        return {"status": "skipped_headroom", "integrations": []}
-    # The list allocation is not bounded by Python's GC API. A healthy-headroom
-    # preflight is required. Do not do this on automatic pressure captures.
-    objects = gc.get_objects()
-    totals = {}
-    total_attributed = 0
-    examined = 0
-    status = "complete"
-    for obj in objects:
-        if examined >= MAX_CENSUS_OBJECTS:
-            status = "object_cap"
-            break
-        if examined % 8192 == 0:
-            if cancel is not None and cancel.is_set():
-                status = "cancelled"
-                break
-            if time.monotonic() - started >= MAX_CENSUS_SECONDS:
-                status = "time_cap"
-                break
-            if memory_headroom()["available_kib"] < 1500 * 1024:
-                status = "headroom_cap"
-                break
-        examined += 1
-        cls = type(obj)
-        try:
-            module = type.__getattribute__(cls, "__module__")
-            owner = class_owner(module)
-            if owner is None:
-                continue
-            size = object.__sizeof__(obj)
-        except (AttributeError, TypeError, ValueError):
-            continue
-        row = totals.setdefault(owner, [0, 0])
-        row[0] += size
-        row[1] += 1
-        total_attributed += size
-    total_objects = len(objects)
-    del objects
-    ranking = [{"integration": name, "bytes": size, "count": count}
-               for name, (size, count) in sorted(totals.items(), key=lambda pair: (-pair[1][0], pair[0]))[:30]]
-    return {"status": status, "method": "gc_tracked_integration_class_shallow",
-            "objects_examined": examined, "gc_tracked_objects": total_objects,
-            "attributed_bytes": total_attributed, "integrations": ranking,
-            "integration_count": len(totals), "elapsed_seconds": round(time.monotonic() - started, 3)}
+    if cancel.is_set():
+        return {"status": "cancelled", "method": "heapy_absolute_heap"}
+    if not can_heap(baseline):
+        return {"status": "skipped_headroom", "method": "heapy_absolute_heap"}
+    from guppy import hpy
 
-def summarize_traces(snapshot):
-    """Attribute live traced allocations to nearest integration traceback frame."""
-    totals = {}
-    sites = {}
-    total = attributed = count = attributed_count = 0
-    for trace in snapshot.traces:
-        total += trace.size
-        count += 1
-        for frame in reversed(trace.traceback):
-            owner = integration_owner(frame.filename)
-            if owner is None:
-                continue
-            attributed += trace.size
-            attributed_count += 1
-            row = totals.setdefault(owner, [0, 0])
-            row[0] += trace.size
-            row[1] += 1
-            # Only the integration-relative file basename and line, not source,
-            # arbitrary paths, user locals, or object content.
-            name = frame.filename.replace("\\", "/").rsplit("/", 1)[-1]
-            if re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", name):
-                key = (owner, name, frame.lineno)
-                if key in sites or len(sites) < 4096:
-                    sites[key] = sites.get(key, 0) + trace.size
+    started = time.monotonic()
+    roots, roots_complete = ({}, False)
+    if root_provider is not None:
+        try:
+            snapshot = root_provider()
+            if snapshot is not None:
+                roots, roots_complete = snapshot
+        except Exception:
+            pass
+    if cancel.is_set() or not can_heap(memory_headroom()):
+        return {"status": "skipped_headroom_or_cancelled", "method": "heapy_absolute_heap"}
+    hp = hpy()
+    heap = hp.heap()
+    heap_bytes, count = int(heap.size), int(heap.count)
+    totals, counts, types = Counter(), Counter(), []
+    limits = []
+    def safe():
+        return (not cancel.is_set() and time.monotonic()-started < HEAP_SECONDS
+                and can_heap(memory_headroom()))
+    if count <= MAX_HEAP_OBJECTS_FOR_PARTITION and safe():
+        # The type partition is disjoint and, unlike byclodo, does not ask
+        # Heapy to build its additional GC referrer inventory. It does not
+        # assign arbitrary containers to whichever integration references them.
+        for index, row in enumerate(heap.bytype.stat.get_rows()):
+            if index >= 50000 or (index % 128 == 0 and not safe()):
+                limits.append("type_partition_budget")
+                break
+            label = str(row.name)
+            if len(types) < 30 and re.fullmatch(r"[A-Za-z0-9_. :<>-]{1,160}", label):
+                types.append({"type": label, "bytes": int(row.size), "count": int(row.count)})
+            domain = class_owner(label)
+            if domain is not None:
+                totals[domain] += int(row.size)
+                counts[domain] += int(row.count)
+    else:
+        limits.append("type_partition_budget")
+    del heap
+    # Root results are separate from type attribution and not summed with it.
+    # Prioritize large typed owners; at most eight expensive native queries.
+    domains = sorted(roots, key=lambda name: (-totals[name], name))
+    selected = domains[:MAX_HEAP_ROOT_DOMAINS]
+    if len(domains) > len(selected) or not roots_complete:
+        limits.append("root_scope_limited")
+    dominated = {}
+    for domain in selected:
+        if not safe():
+            limits.append("root_time_or_headroom_budget")
             break
-    ranking = [{"integration": name, "bytes": size, "count": blocks}
-               for name, (size, blocks) in sorted(totals.items(), key=lambda pair: (-pair[1][0], pair[0]))[:30]]
-    top_sites = [{"integration": owner, "file": filename, "line": line, "bytes": size}
-                 for (owner, filename, line), size in sorted(sites.items(), key=lambda pair: (-pair[1], pair[0]))[:30]]
-    return {"method": "live_allocations_since_trace_start_nearest_integration_frame",
-            "total_bytes": total, "total_blocks": count, "attributed_bytes": attributed,
-            "attributed_blocks": attributed_count, "unattributed_bytes": total - attributed,
-            "integrations": ranking, "integration_count": len(totals),
-            "top_sites": top_sites}
+        values = roots[domain]
+        if values:
+            dominated[domain] = int(hp.iso(*values).domisize)
+    process_bytes = (baseline["rss_kib"] + baseline["process_swap_kib"]) * 1024
+    typed_bytes = sum(totals.values())
+    return {"method": "heapy_absolute_heap", "status": "partial" if limits else "complete",
+            "limits": limits, "heap_bytes": heap_bytes, "objects": count,
+            "process_bytes": process_bytes, "process_minus_heap_bytes": process_bytes-heap_bytes,
+            "typed_integration_bytes": typed_bytes,
+            "unattributed_heap_bytes": max(0, heap_bytes-typed_bytes),
+            "integrations": [{"integration": name, "bytes": value, "count": counts[name]}
+                             for name, value in totals.most_common(128)],
+            "root_dominated_bytes": dominated, "root_domain_count": len(domains),
+            "top_types": types, "elapsed_seconds": round(time.monotonic()-started, 3)}
+
+
+def _atomic_json(path, value):
+    raw = (json.dumps(value, separators=(",", ":"), allow_nan=False)+"\n").encode()
+    if len(raw) > MAX_REPORT_BYTES:
+        raise ValueError("profile metadata exceeds cap")
+    temp = path.with_name("."+path.name+".tmp")
+    fd = os.open(temp, os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        with os.fdopen(fd, "wb") as file:
+            file.write(raw); file.flush(); os.fsync(file.fileno())
+        os.replace(temp, path)
+        fd = os.open(path.parent, os.O_RDONLY|getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _raw_directory(directory):
+    path = directory / "memray"
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.is_symlink() or not path.is_dir():
+        raise ValueError("unsafe recording directory")
+    os.chmod(path, 0o700)
+    return path
+
+
+def _read_meta(path):
+    if path.is_symlink() or not path.is_file() or not META_NAME.fullmatch(path.name):
+        return None
+    try:
+        with path.open("rb") as f:
+            raw = f.read(MAX_REPORT_BYTES+1)
+        if len(raw) > MAX_REPORT_BYTES:
+            return None
+        data = json.loads(raw)
+        if (not isinstance(data, dict) or data.get("raw_file") != path.with_suffix(".bin").name
+                or data.get("engine") != "memray" or data.get("phase") not in
+                {"recording","pending","analyzed","analysis_failed"}):
+            return None
+        return data
+    except (OSError, ValueError):
+        return None
+
+
+def _prune_raw_temporaries(raw_dir):
+    for path in raw_dir.glob(".capture-*.json.tmp"):
+        if not path.is_symlink() and path.is_file() and META_NAME.fullmatch(path.name[1:-4]):
+            path.unlink()
+
+
+def prune_recordings(directory, reserve=0, preserve=None):
+    """Retain rolling evidence, preferring interrupted and incident windows.
+
+    Never follow or delete symlinks or unrelated files. Byte and count limits
+    apply to closed recordings; the active mmap may overshoot between checks.
+    """
+    raw_dir = _raw_directory(directory)
+    files = []
+    for path in raw_dir.iterdir():
+        if not RAW_NAME.fullmatch(path.name) or path.is_symlink() or not path.is_file():
+            continue
+        stat = path.stat()
+        meta_path = path.with_suffix(".json")
+        meta = _read_meta(meta_path)
+        protected = bool(meta and (meta.get("interrupted") or meta.get("incident")))
+        files.append((protected, stat.st_mtime, path, stat.st_size, meta))
+    total, count = sum(x[3] for x in files), len(files)
+    now = time.time()
+    for _, modified, path, size, meta in sorted(files, key=lambda x:(x[0],x[1],x[2].name)):
+        if path.name == preserve:
+            continue
+        if (modified < now-REPORT_RETENTION or size > MAX_RAW_BYTES or
+                total+reserve > MAX_RAW_TOTAL or count+(1 if reserve else 0) > MAX_RAW_FILES):
+            path.unlink()
+            if meta is not None:
+                path.with_suffix(".json").unlink(missing_ok=True)
+            total -= size
+            count -= 1
+    if total+reserve > MAX_RAW_TOTAL or count+(1 if reserve else 0) > MAX_RAW_FILES:
+        raise ValueError("recording retention budget exceeded")
+    # Remove only exact, orphaned owned temporary/metadata names, never pending
+    # metadata from a failed create until it has been recovered and reported.
+    _prune_raw_temporaries(raw_dir)
+    for path in raw_dir.glob("capture-*.json"):
+        meta = _read_meta(path)
+        if meta and meta["phase"] in {"analyzed","analysis_failed"} and not path.with_suffix(".bin").exists():
+            path.unlink()
+    return {"recording_count": count, "recording_bytes": total}
+
+
+def _analyze_raw(raw, cancel):
+    """Bounded separate-process decoding; never parse while memory is critical."""
+    baseline = memory_headroom()
+    if cancel.is_set() or not can_start(baseline):
+        return None, "deferred"
+    if raw.is_symlink() or not raw.is_file() or raw.stat().st_size > MAX_RAW_BYTES:
+        return None, "invalid_recording"
+    import memray
+    env = os.environ.copy()
+    # HA may install requirements under a separate deps directory.
+    package_parent = str(Path(memray.__file__).resolve().parent.parent)
+    env["PYTHONPATH"] = package_parent
+    # Bound stderr on disk in the child with RLIMIT_FSIZE rather than
+    # buffering arbitrarily many parser warnings in the Core process.
+    with tempfile.TemporaryFile() as warnings:
+        proc = subprocess.Popen([sys.executable, str(Path(__file__).with_name("memray_analysis.py")), str(raw)],
+                                stdout=subprocess.PIPE, stderr=warnings, env=env)
+        deadline = time.monotonic()+ANALYSIS_SECONDS
+        try:
+            while True:
+                try:
+                    output, _ = proc.communicate(timeout=.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    unsafe = not can_continue(memory_headroom(), baseline)
+                    if cancel.is_set() or unsafe or time.monotonic() >= deadline:
+                        proc.kill(); proc.communicate()
+                        return None, "deferred" if cancel.is_set() or unsafe else "analysis_timeout"
+            if proc.returncode or len(output)>MAX_REPORT_BYTES:
+                return None, "analysis_failed"
+            value = json.loads(output)
+            if not isinstance(value, dict) or not value.get("native_traces"):
+                return None, "analysis_failed"
+            warnings.seek(0)
+            return value, "reader_warning" if warnings.read(1) else "complete"
+        except (OSError, ValueError):
+            return None, "analysis_failed"
+        finally:
+            if proc.poll() is None:
+                proc.kill(); proc.communicate()
+
+
+def _finalize_meta(directory, path, meta, cancel):
+    """Write a bounded report and then advance the durable raw metadata."""
+    raw = path.with_suffix(".bin")
+    analysis, state = _analyze_raw(raw, cancel)
+    interrupted = bool(meta.get("interrupted"))
+    result = {**meta, "phase": "pending" if state == "deferred" else
+              ("analyzed" if analysis is not None else "analysis_failed"),
+              "status": "analysis_deferred" if state == "deferred" else
+              ("partial_interrupted" if interrupted and analysis is not None else
+               "partial_reader_warning" if state == "reader_warning" else
+               "complete" if analysis is not None else state),
+              "analysis_status": state, "trace_stopped": True,
+              "allocation": analysis["allocation"] if analysis else None,
+              "peak": analysis["peak"] if analysis else None,
+              "native_traces": analysis["native_traces"] if analysis else None,
+              "raw_bytes": raw.stat().st_size if raw.is_file() and not raw.is_symlink() else 0}
+    if meta.get("before") and meta.get("after"):
+        before, after = meta["before"], meta["after"]
+        delta = ((after["rss_kib"]+after["process_swap_kib"])-(before["rss_kib"]+before["process_swap_kib"]))*1024
+        result["rss_plus_swap_delta_bytes"] = delta
+        if analysis is not None:
+            result["recorded_retained_minus_process_delta_bytes"] = analysis["allocation"]["total_bytes"]-delta
+    report_name = meta.get("report_file")
+    if not isinstance(report_name, str) or not REPORT_NAME.fullmatch(report_name):
+        report_name = None
+    result.pop("report_file", None)
+    result = persist_report(result, directory, report_name)
+    meta.update(phase=result["phase"], analysis_status=state, report_file=result["file"])
+    _atomic_json(path, meta)
+    return result
+
+
+def recover_pending(directory, cancel, limit=1):
+    """Recover recording markers from interrupted processes and deferred files."""
+    if cancel.is_set() or not CAPTURE_LOCK.acquire(blocking=False):
+        return []
+    try:
+        raw_dir = _raw_directory(directory)
+        _prune_raw_temporaries(raw_dir)
+        results = []
+        for path in sorted(raw_dir.glob("capture-*.json"), reverse=True):
+            if len(results) >= limit or cancel.is_set():
+                break
+            meta = _read_meta(path)
+            if not meta or meta["phase"] not in {"recording","pending"}:
+                continue
+            if meta["phase"] == "recording":
+                raw = path.with_suffix(".bin")
+                meta.update(phase="pending", interrupted=True, stop_reason="process_interrupted",
+                            finished_at=raw.stat().st_mtime if not raw.is_symlink() and raw.is_file() else time.time())
+                _atomic_json(path, meta)
+            if not can_start(memory_headroom()):
+                break
+            results.append(_finalize_meta(directory, path, meta, cancel))
+        prune_recordings(directory)
+        return results
+    finally:
+        CAPTURE_LOCK.release()
+
 
 def prune_reports(directory, now, preserve=None):
     """Enforce report age, count and byte limits; only remove owned files."""
@@ -183,9 +379,12 @@ def prune_orphan_temporaries(directory):
     return removed
 
 
-def persist_report(result, directory):
+def persist_report(result, directory, name=None):
     directory.mkdir(parents=True, exist_ok=True)
-    name = "core-profile-" + str(time.time_ns()) + ".json"
+    if name is None:
+        name = "core-profile-" + str(time.time_ns()) + ".json"
+    elif not REPORT_NAME.fullmatch(name):
+        raise ValueError("invalid checkpoint report name")
     result["file"] = name
     payload = (json.dumps(result, separators=(",", ":"), allow_nan=False) + "\n").encode()
     if len(payload) > MAX_REPORT_BYTES:
@@ -209,82 +408,99 @@ def persist_report(result, directory):
     prune_reports(directory, time.time(), preserve=dest)
     return result
 
-def capture_profile(seconds, include_census, directory: pathlib.Path, cancel: threading.Event):
-    """One real allocation capture inside HA Core; duration bounded to 5-60s."""
+def capture_profile(seconds, include_census, directory: Path, cancel: threading.Event,
+                    root_provider=None, on_checkpoint=None, automatic=False,
+                    incident=None):
+    """Record real native and Python allocation paths before/through growth.
+
+    No automated heap traversal. Only one process-wide tracker owned at a time.
+    Raw recordings and start metadata are persisted before a possible OOM.
+    """
     if type(seconds) is not int or not 5 <= seconds <= 60 or type(include_census) is not bool:
         return {"status": "invalid_duration"}
     if cancel.is_set():
         return {"status": "cancelled"}
     if not CAPTURE_LOCK.acquire(blocking=False):
         return {"status": "busy"}
-    owns_trace = False
     try:
         if tracemalloc.is_tracing():
             return {"status": "skipped_existing_tracer"}
         before = memory_headroom()
         if not can_start(before):
             return {"status": "skipped_headroom", "before": before}
-        census = direct_instance_census(cancel) if include_census else None
-        if cancel.is_set():
-            return {"status": "cancelled"}
+        census = heap_census(root_provider, before, cancel) if include_census and not automatic else None
+        checkpoint = None
+        if census is not None:
+            checkpoint = persist_report({"version": PROFILE_VERSION, "engine": "memray", "pid": os.getpid(),
+                                         "status": "census_checkpoint", "census": census,
+                                         "allocation": None, "trace_stopped": True, "before": before}, directory)
         before = memory_headroom()
-        if not can_start(before):
-            return {"status": "skipped_headroom_after_census", "before": before, "census": census}
-        if tracemalloc.is_tracing():
-            return {"status": "skipped_existing_tracer"}
-        started_wall = time.time()
+        if cancel.is_set() or not can_start(before):
+            result = {"version": PROFILE_VERSION, "engine": "memray", "pid": os.getpid(),
+                      "status": "cancelled" if cancel.is_set() else "skipped_headroom_after_census",
+                      "census": census, "allocation": None, "trace_stopped": True, "before": before}
+            return persist_report(result, directory, checkpoint["file"]) if checkpoint is not None else result
+        import memray
+        raw_dir = _raw_directory(directory)
+        prune_recordings(directory, reserve=MAX_RAW_BYTES)
+        if shutil.disk_usage(raw_dir).free < MAX_RAW_BYTES + 64*MIB:
+            result = {"status": "insufficient_disk", "before": before, "census": census,
+                      "engine": "memray", "trace_stopped": True, "allocation": None}
+            return persist_report(result, directory, checkpoint["file"]) if checkpoint is not None else result
+        raw = raw_dir / ("capture-"+str(time.time_ns())+".bin")
+        meta_path = raw.with_suffix(".json")
+        meta = {"version": PROFILE_VERSION, "engine": "memray", "phase": "recording",
+                "raw_file": raw.name, "pid": os.getpid(), "started_at": time.time(),
+                "requested_seconds": seconds, "before": before, "census": census,
+                "automatic": automatic, "interrupted": False, "incident": False,
+                "trace_python_allocators": False}
+        if checkpoint is not None:
+            meta["report_file"] = checkpoint["file"]
+        _atomic_json(meta_path, meta)
         started = time.monotonic()
-        tracemalloc.start(3)
-        owns_trace = True
-        status = "complete"
-        tracer_peak = 0
-        sampled_peak = 0
-        snapshot = None
-        while True:
-            now = time.monotonic()
-            current, peak = tracemalloc.get_traced_memory()
-            overhead = tracemalloc.get_tracemalloc_memory()
-            tracer_peak = max(tracer_peak, overhead)
-            sampled_peak = max(sampled_peak, peak)
-            headroom = memory_headroom()
-            if cancel.is_set():
-                status = "cancelled"
-                break
-            if not can_continue(headroom, before):
-                status = "aborted_headroom"
-                break
-            if overhead >= MAX_TRACER_BYTES or current >= MAX_TRACED_BYTES:
-                status = "aborted_trace_budget"
-                # If only the traced application bytes reached the cap, a
-                # partial snapshot can still be safe: its copy cost depends
-                # primarily on the tracer metadata, not application bytes.
-                if overhead < MAX_TRACER_BYTES and headroom["available_kib"] >= 1800 * 1024:
-                    snapshot = tracemalloc.take_snapshot()
-                    status = "partial_trace_budget"
-                break
-            if now - started >= seconds:
-                # Snapshot creation copies traces. A stricter headroom gate
-                # ensures no heap-wide enumeration during critical pressure.
-                if headroom["available_kib"] >= 1500 * 1024:
-                    snapshot = tracemalloc.take_snapshot()
-                else:
-                    status = "skipped_snapshot_headroom"
-                break
-            cancel.wait(min(0.25, max(0.0, seconds - (now - started))))
-        elapsed = time.monotonic() - started
-        # Stop before the heavier Python-level report aggregation.
-        tracemalloc.stop()
-        owns_trace = False
-        allocation = summarize_traces(snapshot) if snapshot is not None else None
-        del snapshot
-        result = {"version": PROFILE_VERSION, "status": status, "pid": os.getpid(),
-                  "started_at": started_wall, "finished_at": time.time(),
-                  "requested_seconds": seconds, "elapsed_seconds": round(elapsed, 3),
-                  "before": before, "after": memory_headroom(), "census": census,
-                  "allocation": allocation, "tracer_overhead_peak_bytes": tracer_peak,
-                  "traced_peak_bytes": sampled_peak, "trace_stopped": not tracemalloc.is_tracing()}
-        return persist_report(result, directory)
+        reason = "duration"
+        try:
+            with memray.Tracker(destination=memray.FileDestination(raw, compress_on_exit=False),
+                                native_traces=True, trace_python_allocators=False,
+                                file_format=memray.FileFormat.ALL_ALLOCATIONS,
+                                memory_interval_ms=100):
+                os.chmod(raw, 0o600)
+                meta["recording_started_at"] = time.time()
+                _atomic_json(meta_path, meta)
+                fd = os.open(raw_dir, os.O_RDONLY|getattr(os, "O_DIRECTORY", 0))
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                if on_checkpoint is not None:
+                    on_checkpoint({"raw_file": raw.name, "started_at": meta["recording_started_at"]})
+                while True:
+                    if cancel.is_set():
+                        reason = "cancelled"
+                        break
+                    if not can_continue(memory_headroom(), before):
+                        reason = "headroom"
+                        break
+                    if raw.stat().st_size >= RAW_STOP_BYTES:
+                        reason = "file_budget"
+                        break
+                    if time.monotonic()-started >= seconds:
+                        break
+                    cancel.wait(.25)
+        except (RuntimeError, OSError, ValueError, MemoryError) as exc:
+            # Do not discard a file if tracking started before an exception.
+            reason = "capture_error"
+            meta["capture_error_type"] = type(exc).__name__
+        after = memory_headroom()
+        meta.update(phase="pending", finished_at=time.time(), after=after,
+                    elapsed_seconds=round(time.monotonic()-started,3), stop_reason=reason,
+                    incident=bool(reason=="headroom" or (incident and incident())), interrupted=reason=="capture_error")
+        if raw.is_file() and not raw.is_symlink():
+            with raw.open("rb") as file:
+                os.fsync(file.fileno())
+        _atomic_json(meta_path, meta)
+        result = _finalize_meta(directory, meta_path, meta, cancel)
+        prune_recordings(directory, preserve=raw.name)
+        return result
     finally:
-        if owns_trace:
-            tracemalloc.stop()
         CAPTURE_LOCK.release()

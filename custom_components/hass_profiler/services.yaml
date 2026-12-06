@@ -1,10 +1,10 @@
 profile_memory:
   name: Profile memory
-  description: Capture bounded in-Core Python allocation data and return the saved report. Shared cooldown and headroom protections apply.
+  description: Capture native and Python allocation paths with Memray and return the saved report. A manual request can interrupt an automatic recording window; headroom and manual rate limits apply.
   fields:
     seconds:
       name: Duration
-      description: Capture duration, between 5 and 60 seconds.
+      description: Manual allocation capture duration, between 5 and 60 seconds. Automatic recording uses rolling 60-second windows.
       selector:
         number:
           min: 5
@@ -13,7 +13,7 @@ profile_memory:
           mode: box
     include_census:
       name: Include existing object census
-      description: Optionally inspect shallow sizes of GC-tracked integration-defined instances before tracing. Only use with ample headroom.
+      description: Request a Heapy census of the existing Python heap before tracing. Requires extra available memory; it can pause the event loop and is never performed automatically.
       default: false
       selector:
         boolean:

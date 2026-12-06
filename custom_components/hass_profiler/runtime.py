@@ -16,7 +16,7 @@ from . import profiler
 from .telemetry import LinuxSampler
 
 LOG = logging.getLogger(__name__)
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 GROWTH_FLAGS = {"rapid_60s", "rapid_5min", "rising_high_core"}
 REPORT_NAME = re.compile(r"core-profile-[0-9]{1,24}\.json")
 RATE_WINDOW = 300
@@ -25,6 +25,8 @@ CONTROL_CAP = 16384
 INTERVAL = 15
 HOUSEKEEP_INTERVAL = 86400
 HOUSEKEEP_RETRY = 60
+AUTO_SECONDS = 60
+INCIDENT_FLAGS = GROWTH_FLAGS | {"absolute_core", "critical_available", "critical_swap_free", "absolute_swap"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,12 +101,14 @@ class Runtime:
     event loop. stop() prevents further requests, cancels capture cooperatively
     and joins both workers before returning.
     """
-    def __init__(self, directory: Path, settings: Settings):
+    def __init__(self, directory: Path, settings: Settings, root_provider=None):
         self.directory = directory
         self.settings = settings
+        self.root_provider = root_provider
         self.lock = threading.RLock()
         self.stopping = threading.Event()
         self.stopped = threading.Event()
+        self.monitor_wake = threading.Event()
         self.sampler = LinuxSampler()
         self.detector = Detector(Journal(directory), rapid_mib=settings.rapid_mib,
                                  rapid_5min_mib=settings.rapid_5min_mib,
@@ -113,9 +117,18 @@ class Runtime:
         self.detector.arm(time.time())
         self.attempts: list[float] = []
         self.last: dict = {"status": "idle"}
-        self.high_attempted = False
+        self.last_manual_at = None
+        self.last_skip = None
         self.storage_ok = True
         self.active: Future | None = None
+        self.active_mode = None
+        self.active_cancel = None
+        self.active_incident = None
+        self.manual_pending = False
+        self.recovery_last = []
+        self.next_auto_at = 0.0
+        self.previous_window_end = None
+        self.next_recovery = 0.0
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hass-profiler-capture")
         self.monitor: threading.Thread | None = None
         self.last_status_write = 0.0
@@ -140,7 +153,13 @@ class Runtime:
                 raise ValueError("invalid control state")
             self.attempts = sorted(attempts)
             self.last = last
-            self.high_attempted = value.get("high_attempted") is True
+            finished = last.get("recording_finished_at")
+            if type(finished) in (int, float) and 0 <= finished <= time.time()+5:
+                self.previous_window_end = finished
+            manual = value.get("last_manual_at", self.attempts[-1] if self.attempts else None)
+            if manual is not None and (type(manual) not in (float, int) or not 0 <= manual <= time.time()+5):
+                raise ValueError("invalid manual cooldown")
+            self.last_manual_at = manual
             if last.get("status") == "running":
                 self.last = {**last, "status": "interrupted"}
         except (OSError, ValueError, TypeError, KeyError):
@@ -150,7 +169,7 @@ class Runtime:
 
     def _persist(self):
         atomic_json(self.directory, "profile-control.json", {
-            "attempts": self.attempts, "last": self.last, "high_attempted": self.high_attempted})
+            "attempts": self.attempts, "last": self.last, "last_manual_at": self.last_manual_at})
 
     def _status_locked(self) -> dict:
         sample = self.detector.ring[-1] if self.detector.ring else None
@@ -164,6 +183,10 @@ class Runtime:
                 "buffer_samples": len(self.detector.ring),
                 "profiling": "automatic" if self.settings.automatic_memory_profiling and self.storage_ok else "manual_or_disabled",
                 "profile_last": dict(self.last), "storage_ok": self.storage_ok,
+                "profile_skip": self.last_skip,
+                "profile_worker_mode": self.active_mode if self.active is not None and not self.active.done() else None,
+                "automatic_window_seconds": AUTO_SECONDS,
+                "recovery_last": list(self.recovery_last),
                 "housekeeping": dict(self.housekeeping)}
 
     def status(self) -> dict:
@@ -199,6 +222,7 @@ class Runtime:
                 raise ValueError("incident retention limit could not be enforced")
             result = profiler.prune_reports(self.directory, now)
             result["removed_temporaries"] = profiler.prune_orphan_temporaries(self.directory)
+            result.update(profiler.prune_recordings(self.directory))
             journals = self.detector.journal.files()
             self.housekeeping = {"status": "complete", "last_run_at": now,
                                  "incident_count": len(journals),
@@ -213,7 +237,14 @@ class Runtime:
         self._write_status_locked(force=True)
 
     def _monitor(self):
+        # Recover interrupted files without risking a new heap census. The
+        # parser has an independent admission check and subprocess budget.
+        self._recover()
         while not self.stopping.is_set():
+            self.monitor_wake.clear()
+            with self.lock:
+                if not self.stopping.is_set():
+                    self._housekeep_locked()
             try:
                 sample = self.sampler.read()
                 self.observe(sample, time.time())
@@ -225,10 +256,27 @@ class Runtime:
                     except (OSError, ValueError, RuntimeError):
                         self.storage_ok = False
                 LOG.warning("Native monitoring sample or journal unavailable")
-            with self.lock:
-                if not self.stopping.is_set():
-                    self._housekeep_locked()
-            self.stopping.wait(INTERVAL)
+            # With automatic recording disabled, retry deferred interrupted
+            # files periodically after headroom returns; avoid a busy retry loop.
+            if not self.settings.automatic_memory_profiling and time.monotonic() >= self.next_recovery:
+                with self.lock:
+                    idle = not self.manual_pending and (self.active is None or self.active.done())
+                if idle:
+                    self._recover()
+                    self.next_recovery = time.monotonic()+60
+            self.monitor_wake.wait(INTERVAL)
+
+    def _recover(self):
+        try:
+            results = profiler.recover_pending(self.directory, self.stopping, limit=1)
+            if results:
+                with self.lock:
+                    self.recovery_last = [{"file": x.get("file"), "raw_file": x.get("raw_file"),
+                                           "status": x.get("status"), "interrupted": x.get("interrupted")}
+                                          for x in results]
+                    self._write_status_locked(force=True)
+        except Exception:
+            LOG.warning("Memray recording recovery failed; raw evidence retained where available")
 
     def observe(self, sample: Sample, now: float) -> Future | None:
         with self.lock:
@@ -237,53 +285,117 @@ class Runtime:
             if not self.detector.feed(sample, now):
                 return None
             flags = self.detector.flags
-            if "absolute_core" not in flags:
-                self.high_attempted = False
-            reasons = flags & GROWTH_FLAGS
-            if "absolute_core" in flags and not self.high_attempted:
-                reasons.add("absolute_core")
+            reasons = flags & INCIDENT_FLAGS
             future = None
-            if (self.settings.automatic_memory_profiling and reasons and self.storage_ok
-                    and sample.available is not None and sample.available >= 1800
-                    and sample.swap_free is not None and sample.swap_free >= 800
-                    and sample.core is not None and "headroom_unknown" not in flags):
-                future = self._request_locked(self.settings.profile_seconds, False, reasons, now, sample)
+            if self.active is not None and not self.active.done() and reasons and self.active_incident is not None:
+                self.active_incident.set()
+                entered = reasons - set(self.last.get("reasons", []))
+                if entered and self.detector.journal.active is not None:
+                    self.last["reasons"] = sorted(set(self.last.get("reasons", [])) | reasons)
+                    try:
+                        self.detector.record({"type": "profile_incident", "ts": now,
+                                              "raw_file": self.last.get("raw_file"), "reasons": sorted(entered)})
+                        self._persist()
+                    except (OSError, ValueError, RuntimeError):
+                        self.storage_ok = False
+                        self.active_cancel.set()
+            if self.settings.automatic_memory_profiling and self.storage_ok and not self.manual_pending:
+                if (sample.available is None or sample.available < 1800
+                        or sample.swap_free is None or sample.swap_free < 800
+                        or sample.process_rss is not None and not 0 < sample.process_rss < 2800
+                        or sample.core is None or "headroom_unknown" in flags):
+                    self._record_skip("insufficient_headroom", now, flags)
+                elif (self.active is None or self.active.done()) and time.monotonic() < self.next_auto_at:
+                    self._record_skip("recorder_backoff", now, flags)
+                elif self.active is None or self.active.done():
+                    future = self._request_locked(AUTO_SECONDS, False, reasons | {"pretrigger_recording"}, now, sample, automatic=True)
+                    if future is not None:
+                        self.last_skip = None
+            else:
+                self.last_skip = None
             self._write_status_locked()
             return future
+
+    def _record_skip(self, reason, now, flags):
+        """Persist changed suppression decisions, not a new row every sample."""
+        if self.last_skip == reason:
+            return
+        try:
+            if self.detector.journal.active is None:
+                self.detector.transition(now, {"profile_coverage_gap"})
+            self.detector.record({"type": "profile_skip", "ts": now,
+                                  "reason": reason, "flags": sorted(flags)})
+            self.last_skip = reason
+        except (OSError, ValueError, RuntimeError):
+            self.storage_ok = False
+            if self.active_cancel is not None:
+                self.active_cancel.set()
+            LOG.warning("Profile suppression metadata persistence failed")
 
     def request_manual(self, seconds: int, include_census: bool) -> Future:
         if type(seconds) is not int or not 5 <= seconds <= 60 or type(include_census) is not bool:
             return completed("invalid_duration")
         with self.lock:
-            future = self._request_locked(seconds, include_census, {"manual_memory_profile"}, time.time(), None)
-            return future if future is not None else completed(self._rejection(time.time()) or "not_dispatched")
+            rejection = self._rejection(time.time(), allow_automatic=True)
+            if rejection:
+                return completed(rejection)
+            self.manual_pending = True
+            active = self.active if self.active is not None and not self.active.done() else None
+            if active is not None:
+                self.active_cancel.set()
+        try:
+            if active is not None:
+                try:
+                    active.result(timeout=25)
+                except Exception:
+                    return completed("automatic_stop_failed")
+            with self.lock:
+                future = self._request_locked(seconds, include_census, {"manual_memory_profile"}, time.time(), None)
+                return future if future is not None else completed(self._rejection(time.time()) or "not_dispatched")
+        finally:
+            with self.lock:
+                self.manual_pending = False
 
-    def _rejection(self, now: float) -> str | None:
+    def _rejection(self, now: float, allow_automatic=False) -> str | None:
         if self.stopping.is_set():
             return "stopped"
         if not self.storage_ok:
             return "storage_unavailable"
-        if self.active is not None and not self.active.done():
+        if self.manual_pending and allow_automatic:
+            return "busy"
+        if self.active is not None and not self.active.done() and not (allow_automatic and self.active_mode == "automatic"):
             return "busy"
         self.attempts = [t for t in self.attempts if now - t < RATE_WINDOW]
         if (len(self.attempts) >= MAX_ATTEMPTS
+                or self.last_manual_at is not None and now - self.last_manual_at < self.settings.cooldown_seconds
                 or self.attempts and now - self.attempts[-1] < self.settings.cooldown_seconds):
             return "cooldown"
         return None
 
-    def _request_locked(self, seconds, include_census, reasons, now, sample) -> Future | None:
-        if self._rejection(now):
-            return None
-        self.attempts.append(now)
-        if "absolute_core" in self.detector.flags:
-            self.high_attempted = True
+    def _request_locked(self, seconds, include_census, reasons, now, sample, automatic=False) -> Future | None:
+        if automatic:
+            if self.stopping.is_set() or not self.storage_ok or self.manual_pending or (self.active is not None and not self.active.done()):
+                return None
+        else:
+            if self._rejection(now):
+                return None
+            self.attempts.append(now)
+            self.last_manual_at = now
+        cancel = threading.Event()
+        incident = threading.Event()
+        if reasons & INCIDENT_FLAGS:
+            incident.set()
+        self.active_mode = "automatic" if automatic else "manual"
+        self.active_cancel = cancel
+        self.active_incident = incident
         self.last = {"status": "running", "requested_at": now, "reasons": sorted(reasons),
-                     "seconds": seconds, "sample": asdict(sample) if sample else None}
+                     "mode": self.active_mode, "seconds": seconds, "sample": asdict(sample) if sample else None}
         try:
             self._persist()
-            if self.detector.journal.active is None:
+            if self.detector.journal.active is None and not automatic:
                 self.detector.transition(now, reasons)
-            self.detector.record({"type": "profile_start", **self.last})
+            if self.detector.journal.active is not None:
+                self.detector.record({"type": "profile_start", **self.last})
             self._write_status_locked(force=True)
         except (OSError, ValueError, RuntimeError):
             self.storage_ok = False
@@ -291,27 +403,70 @@ class Runtime:
             LOG.warning("Profile request not dispatched: persistence failed")
             return None
         LOG.info("Native memory profile requested: %s", ",".join(sorted(reasons)))
-        self.active = self.worker.submit(self._execute, seconds, include_census)
+        self.active = self.worker.submit(self._execute, seconds, include_census, automatic, cancel, incident)
+        self.active.add_done_callback(lambda _: self.monitor_wake.set())
         return self.active
 
-    def _execute(self, seconds: int, include_census: bool) -> dict:
+    def _publish_checkpoint(self, checkpoint):
+        name = checkpoint.get("raw_file")
+        if not isinstance(name, str) or not profiler.RAW_NAME.fullmatch(name):
+            raise ValueError("invalid allocation checkpoint name")
+        raw = self.directory / "memray" / name
+        if raw.is_symlink() or not raw.is_file() or profiler._read_meta(raw.with_suffix(".json")) is None:
+            raise ValueError("census checkpoint not verified")
+        with self.lock:
+            try:
+                if self.previous_window_end is not None:
+                    checkpoint = {**checkpoint, "coverage_gap_seconds": round(max(0, checkpoint["started_at"]-self.previous_window_end), 3)}
+                self.last = {**self.last, **checkpoint}
+                self._persist()
+                if self.detector.journal.active is not None:
+                    self.detector.record({"type": "profile_checkpoint", **self.last})
+                self._write_status_locked(force=True)
+            except (OSError, ValueError, RuntimeError):
+                self.storage_ok = False
+                raise
+
+    def _execute(self, seconds: int, include_census: bool, automatic, cancel, incident) -> dict:
         try:
-            result = profiler.capture_profile(seconds, include_census, self.directory, self.stopping)
+            result = profiler.capture_profile(seconds, include_census, self.directory, cancel,
+                                              self.root_provider, self._publish_checkpoint, automatic,
+                                              incident.is_set)
             status = result.get("status")
             if result.get("file") and not verified_report(self.directory, result):
                 result = {"status": "report_unverified"}
-            elif status in {"complete", "partial_trace_budget"} and not result.get("file"):
+            elif status in {"complete", "partial_interrupted", "partial_reader_warning", "analysis_deferred"} and not result.get("file"):
                 result = {"status": "report_unverified"}
-        except (OSError, ValueError, RuntimeError, MemoryError) as exc:
+        except Exception as exc:
             LOG.warning("Native profile failed: %s", type(exc).__name__)
             result = {"status": "capture_failed", "error_type": type(exc).__name__}
-        outcome = {"status": result["status"], "finished_at": time.time()}
+        outcome = {"status": result["status"], "finished_at": time.time(),
+                   "raw_file": result.get("raw_file"), "stop_reason": result.get("stop_reason")}
         if "file" in result:
             outcome.update(file=result["file"], pid=result.get("pid"))
         ranking = (result.get("allocation") or {}).get("integrations") or []
         if ranking:
             outcome.update(top_integration=ranking[0]["integration"], top_bytes=ranking[0]["bytes"])
+        census = result.get("census") or {}
+        if census:
+            outcome.update(census_status=census["status"], census_heap_bytes=census.get("heap_bytes"),
+                           census_process_bytes=census.get("process_bytes"))
+            if census.get("integrations"):
+                top = census["integrations"][0]
+                outcome.update(top_census_integration=top["integration"], top_census_bytes=top["bytes"])
         with self.lock:
+            finished = result.get("finished_at")
+            if type(finished) in (int, float) and result.get("raw_file"):
+                self.previous_window_end = finished
+                outcome["recording_finished_at"] = finished
+            if automatic:
+                # Normal rollovers have no intentional cooldown; failed or
+                # prematurely exhausted windows back off to avoid churn.
+                reason = result.get("stop_reason")
+                if reason in {"headroom", "file_budget"}:
+                    self.next_auto_at = time.monotonic()+INTERVAL
+                elif reason == "capture_error" or result["status"] in {"capture_failed", "insufficient_disk", "skipped_existing_tracer", "busy", "report_unverified"}:
+                    self.next_auto_at = time.monotonic()+60
             self.last = {**self.last, **outcome}
             try:
                 self._persist()
@@ -323,12 +478,17 @@ class Runtime:
                 self.last = {**outcome, "status": "control_storage_failed"}
                 LOG.warning("Profile result metadata persistence failed")
         LOG.info("Native memory profile outcome: %s", outcome["status"])
+        if not cancel.is_set() and not self.stopping.is_set():
+            self._recover()
         return result
 
     def stop(self):
         with self.lock:
             first = not self.stopping.is_set()
             self.stopping.set()
+            self.monitor_wake.set()
+            if self.active_cancel is not None:
+                self.active_cancel.set()
             monitor = self.monitor
         if not first:
             self.stopped.wait()

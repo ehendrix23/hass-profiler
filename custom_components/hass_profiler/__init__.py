@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .runtime import Runtime, Settings
+from .roots import request_roots
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -14,10 +15,10 @@ if TYPE_CHECKING:
 DOMAIN = "hass_profiler"
 
 
-def _create_runtime(config_path: str, settings: Settings) -> Runtime:
+def _create_runtime(config_path: str, settings: Settings, root_provider=None) -> Runtime:
     share = Path("/share")
     directory = share / "Logs" / DOMAIN.replace("_", "-") if share.is_dir() else Path(config_path) / "hass-profiler-diagnostics"
-    return Runtime(directory, settings)
+    return Runtime(directory, settings, root_provider)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -33,7 +34,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         raise HomeAssistantError("Only one HASS Profiler instance can run")
     settings = Settings(**{**entry.data, **entry.options})
     try:
-        runtime = await hass.async_add_executor_job(_create_runtime, hass.config.config_dir, settings)
+        runtime = await hass.async_add_executor_job(_create_runtime, hass.config.config_dir, settings,
+                                                   lambda: request_roots(hass))
     except (OSError, ValueError) as err:
         raise ConfigEntryNotReady("Native diagnostic storage unavailable") from err
     hass.data[DOMAIN] = runtime

@@ -3,15 +3,15 @@
     "step": {
       "user": {
         "title": "Configure HASS Profiler",
-        "description": "Monitor the current Core process directly. Memory values are RSS plus process swap, not container working set. Automatic captures are limited by independent headroom and rate safeguards. Disable automatic profiling during a migration until the old profiler is stopped.",
+        "description": "Monitor the current Core process directly. Memory values are RSS plus process swap, not container working set. Automatic recording starts before memory alarms, uses rolling 60-second windows, and stops on headroom or storage limits. Heap analysis is manual-only. Disable automatic profiling during a migration until the old profiler is stopped.",
         "data": {
-          "automatic_memory_profiling": "Enable automatic memory profiling",
-          "profile_seconds": "Capture duration (seconds)",
+          "automatic_memory_profiling": "Enable automatic pre-trigger Memray recording",
+          "profile_seconds": "Manual capture duration (seconds)",
           "rapid_mib": "Growth threshold in 60 seconds (MiB)",
           "rapid_5min_mib": "Growth threshold in 5 minutes (MiB)",
           "rising_high_mib": "Rising high-memory threshold (MiB)",
           "absolute_mib": "Absolute memory threshold (MiB)",
-          "cooldown_seconds": "Minimum time between attempts (seconds)"
+          "cooldown_seconds": "Minimum time between manual attempts (seconds)"
         }
       }
     },
@@ -27,13 +27,13 @@
       "init": {
         "title": "HASS Profiler options",
         "data": {
-          "automatic_memory_profiling": "Enable automatic memory profiling",
-          "profile_seconds": "Capture duration (seconds)",
+          "automatic_memory_profiling": "Enable automatic pre-trigger Memray recording",
+          "profile_seconds": "Manual capture duration (seconds)",
           "rapid_mib": "Growth threshold in 60 seconds (MiB)",
           "rapid_5min_mib": "Growth threshold in 5 minutes (MiB)",
           "rising_high_mib": "Rising high-memory threshold (MiB)",
           "absolute_mib": "Absolute memory threshold (MiB)",
-          "cooldown_seconds": "Minimum time between attempts (seconds)"
+          "cooldown_seconds": "Minimum time between manual attempts (seconds)"
         }
       }
     },
