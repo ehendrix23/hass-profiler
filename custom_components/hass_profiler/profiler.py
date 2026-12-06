@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -15,10 +16,11 @@ import time
 import tracemalloc
 
 from .memray_analysis import integration_owner
-from .telemetry import memory_headroom
+from .telemetry import memory_headroom, read_numbers
 
 CAPTURE_LOCK = threading.Lock()
-PROFILE_VERSION = "0.4.0"
+PROFILE_VERSION = "0.4.1"
+LOG = logging.getLogger(__name__)
 MIB = 1024 * 1024
 MAX_REPORT_BYTES = 65536
 MAX_PROFILES = 64
@@ -33,6 +35,7 @@ RAW_STOP_BYTES = 48 * MIB
 MAX_RAW_TOTAL = 256 * MIB
 MAX_RAW_FILES = 8
 ANALYSIS_SECONDS = 15
+ANALYSIS_RSS_LIMIT_KIB = 384 * 1024
 HEAP_SECONDS = 5.0
 MAX_HEAP_ROOT_DOMAINS = 8
 MAX_HEAP_OBJECTS_FOR_PARTITION = 3000000
@@ -262,14 +265,23 @@ def _analyze_raw(raw, cancel):
         try:
             while True:
                 try:
-                    output, _ = proc.communicate(timeout=.25)
+                    output, _ = proc.communicate(timeout=.10)
                     break
                 except subprocess.TimeoutExpired:
                     unsafe = not can_continue(memory_headroom(), baseline)
                     if cancel.is_set() or unsafe or time.monotonic() >= deadline:
                         proc.kill(); proc.communicate()
                         return None, "deferred" if cancel.is_set() or unsafe else "analysis_timeout"
+                    if sys.platform.startswith("linux") and proc.poll() is None:
+                        try:
+                            rss = read_numbers(Path(f"/proc/{proc.pid}/status"), {"VmRSS"}).get("VmRSS")
+                        except (OSError, ValueError):
+                            rss = None
+                        if proc.poll() is None and (rss is None or rss > ANALYSIS_RSS_LIMIT_KIB):
+                            proc.kill(); proc.communicate()
+                            return None, "analysis_rss_budget"
             if proc.returncode or len(output)>MAX_REPORT_BYTES:
+                LOG.warning("Memray analyzer failed: exit=%s, output_bytes=%d", proc.returncode, len(output))
                 return None, "analysis_failed"
             value = json.loads(output)
             if not isinstance(value, dict) or not value.get("native_traces"):
@@ -294,7 +306,7 @@ def _finalize_meta(directory, path, meta, cancel):
               ("partial_interrupted" if interrupted and analysis is not None else
                "partial_reader_warning" if state == "reader_warning" else
                "complete" if analysis is not None else state),
-              "analysis_status": state, "trace_stopped": True,
+              "analysis_status": state, "analysis_version": PROFILE_VERSION, "trace_stopped": True,
               "allocation": analysis["allocation"] if analysis else None,
               "peak": analysis["peak"] if analysis else None,
               "native_traces": analysis["native_traces"] if analysis else None,
@@ -310,7 +322,7 @@ def _finalize_meta(directory, path, meta, cancel):
         report_name = None
     result.pop("report_file", None)
     result = persist_report(result, directory, report_name)
-    meta.update(phase=result["phase"], analysis_status=state, report_file=result["file"])
+    meta.update(phase=result["phase"], analysis_status=state, analysis_version=PROFILE_VERSION, report_file=result["file"])
     _atomic_json(path, meta)
     return result
 
@@ -327,7 +339,13 @@ def recover_pending(directory, cancel, limit=1):
             if len(results) >= limit or cancel.is_set():
                 break
             meta = _read_meta(path)
-            if not meta or meta["phase"] not in {"recording","pending"}:
+            if not meta:
+                continue
+            # Retry failed analysis once on an analyzer upgrade; do not
+            # repeatedly consume resources retrying a permanent failure.
+            retry_upgrade = (meta["phase"] == "analysis_failed"
+                             and meta.get("analysis_version", meta.get("version")) != PROFILE_VERSION)
+            if meta["phase"] not in {"recording","pending"} and not retry_upgrade:
                 continue
             if meta["phase"] == "recording":
                 raw = path.with_suffix(".bin")

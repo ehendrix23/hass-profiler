@@ -76,13 +76,32 @@ def analyze(path: Path):
                 "native_traces": reader.metadata.has_native_traces}
 
 
-if __name__ == "__main__":
+def configure_limits():
     # Never import Home Assistant or analyze unbounded files in Core. Limit
-    # this child independently of the cooperative parent headroom guard.
+    # this child independently of the cooperative parent RSS/headroom guard.
     import resource
     resource.setrlimit(resource.RLIMIT_CPU, (10, 12))
     resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024, 1024 * 1024))
     if sys.platform.startswith("linux"):
-        limit = 512 * 1024 * 1024
+        # Python 3.14 can reserve substantial virtual memory without using
+        # resident RAM. Production starts with ~1 GiB VMS and ~12 MiB RSS.
+        # Capping the *entire* address space at 512 MiB prevents imports.
+        # Permit at most 512 MiB of additional mappings, with a 2 GiB
+        # startup ceiling; the parent independently checks actual RSS.
+        mib = 1024 * 1024
+        with Path("/proc/self/status").open(encoding="ascii") as status:
+            baseline = next((int(line.split()[1])*1024 for line in status if line.startswith("VmSize:")), None)
+        if baseline is None or not 0 < baseline <= 2048*mib:
+            raise RuntimeError("analyzer startup address space outside supported budget")
+        limit = baseline + 512*mib
+        _, hard = resource.getrlimit(resource.RLIMIT_AS)
+        if hard != resource.RLIM_INFINITY:
+            limit = min(limit, hard)
+        if limit <= baseline:
+            raise RuntimeError("insufficient analyzer address-space allowance")
         resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+
+
+if __name__ == "__main__":
+    configure_limits()
     print(json.dumps(analyze(Path(sys.argv[1])), separators=(",", ":"), allow_nan=False))
