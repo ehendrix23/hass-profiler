@@ -52,6 +52,6 @@ class AnalyzerAddressSpaceTests(unittest.TestCase):
                 reports = profiler.recover_pending(directory, threading.Event())
                 self.assertEqual(len(reports), 1)
                 self.assertEqual(reports[0]["status"], "complete")
-                self.assertEqual(reports[0]["analysis_version"], profiler.PROFILE_VERSION)
+                self.assertEqual(reports[0]["analysis_version"], profiler.ANALYSIS_VERSION)
                 self.assertGreaterEqual(reports[0]["allocation"]["total_bytes"], len(retained))
                 self.assertEqual(profiler.recover_pending(directory, threading.Event()), [])

@@ -16,7 +16,7 @@ from . import profiler
 from .telemetry import LinuxSampler
 
 LOG = logging.getLogger(__name__)
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 GROWTH_FLAGS = {"rapid_60s", "rapid_5min", "rising_high_core"}
 REPORT_NAME = re.compile(r"core-profile-[0-9]{1,24}\.json")
 RATE_WINDOW = 300
@@ -463,7 +463,7 @@ class Runtime:
                 # Normal rollovers have no intentional cooldown; failed or
                 # prematurely exhausted windows back off to avoid churn.
                 reason = result.get("stop_reason")
-                if reason in {"headroom", "file_budget"}:
+                if reason in {"headroom", "file_budget", "pressure_extension_limit"}:
                     self.next_auto_at = time.monotonic()+INTERVAL
                 elif reason == "capture_error" or result["status"] in {"capture_failed", "insufficient_disk", "skipped_existing_tracer", "busy", "report_unverified"}:
                     self.next_auto_at = time.monotonic()+60

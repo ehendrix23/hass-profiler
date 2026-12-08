@@ -19,7 +19,9 @@ from .memray_analysis import integration_owner
 from .telemetry import memory_headroom, read_numbers
 
 CAPTURE_LOCK = threading.Lock()
-PROFILE_VERSION = "0.4.1"
+PROFILE_VERSION = "0.4.2"
+# Only change when the analyzer itself changes.
+ANALYSIS_VERSION = "0.4.1"
 LOG = logging.getLogger(__name__)
 MIB = 1024 * 1024
 MAX_REPORT_BYTES = 65536
@@ -34,6 +36,7 @@ MAX_RAW_BYTES = 64 * MIB
 RAW_STOP_BYTES = 48 * MIB
 MAX_RAW_TOTAL = 256 * MIB
 MAX_RAW_FILES = 8
+PRESSURE_EXTENSION_SECONDS = 120
 ANALYSIS_SECONDS = 15
 ANALYSIS_RSS_LIMIT_KIB = 384 * 1024
 HEAP_SECONDS = 5.0
@@ -306,7 +309,7 @@ def _finalize_meta(directory, path, meta, cancel):
               ("partial_interrupted" if interrupted and analysis is not None else
                "partial_reader_warning" if state == "reader_warning" else
                "complete" if analysis is not None else state),
-              "analysis_status": state, "analysis_version": PROFILE_VERSION, "trace_stopped": True,
+              "analysis_status": state, "analysis_version": ANALYSIS_VERSION, "trace_stopped": True,
               "allocation": analysis["allocation"] if analysis else None,
               "peak": analysis["peak"] if analysis else None,
               "native_traces": analysis["native_traces"] if analysis else None,
@@ -322,7 +325,7 @@ def _finalize_meta(directory, path, meta, cancel):
         report_name = None
     result.pop("report_file", None)
     result = persist_report(result, directory, report_name)
-    meta.update(phase=result["phase"], analysis_status=state, analysis_version=PROFILE_VERSION, report_file=result["file"])
+    meta.update(phase=result["phase"], analysis_status=state, analysis_version=ANALYSIS_VERSION, report_file=result["file"])
     _atomic_json(path, meta)
     return result
 
@@ -344,7 +347,7 @@ def recover_pending(directory, cancel, limit=1):
             # Retry failed analysis once on an analyzer upgrade; do not
             # repeatedly consume resources retrying a permanent failure.
             retry_upgrade = (meta["phase"] == "analysis_failed"
-                             and meta.get("analysis_version", meta.get("version")) != PROFILE_VERSION)
+                             and meta.get("analysis_version", meta.get("version")) != ANALYSIS_VERSION)
             if meta["phase"] not in {"recording","pending"} and not retry_upgrade:
                 continue
             if meta["phase"] == "recording":
@@ -477,6 +480,7 @@ def capture_profile(seconds, include_census, directory: Path, cancel: threading.
         _atomic_json(meta_path, meta)
         started = time.monotonic()
         reason = "duration"
+        pressure_extended = False
         try:
             with memray.Tracker(destination=memray.FileDestination(raw, compress_on_exit=False),
                                 native_traces=True, trace_python_allocators=False,
@@ -496,14 +500,24 @@ def capture_profile(seconds, include_census, directory: Path, cancel: threading.
                     if cancel.is_set():
                         reason = "cancelled"
                         break
-                    if not can_continue(memory_headroom(), before):
+                    current = memory_headroom()
+                    if not can_continue(current, before):
                         reason = "headroom"
                         break
                     if raw.stat().st_size >= RAW_STOP_BYTES:
                         reason = "file_budget"
                         break
-                    if time.monotonic()-started >= seconds:
-                        break
+                    elapsed = time.monotonic() - started
+                    if elapsed >= seconds:
+                        # Keep an already-open tracker through the admission gap.
+                        # Do not open a new tracker at this pressure or reset any
+                        # of the original capture's memory, time, or file guards.
+                        if not automatic or can_start(current):
+                            break
+                        if elapsed >= seconds + PRESSURE_EXTENSION_SECONDS:
+                            reason = "pressure_extension_limit"
+                            break
+                        pressure_extended = True
                     cancel.wait(.25)
         except (RuntimeError, OSError, ValueError, MemoryError) as exc:
             # Do not discard a file if tracking started before an exception.
@@ -512,7 +526,8 @@ def capture_profile(seconds, include_census, directory: Path, cancel: threading.
         after = memory_headroom()
         meta.update(phase="pending", finished_at=time.time(), after=after,
                     elapsed_seconds=round(time.monotonic()-started,3), stop_reason=reason,
-                    incident=bool(reason=="headroom" or (incident and incident())), interrupted=reason=="capture_error")
+                    pressure_extended=pressure_extended,
+                    incident=bool(pressure_extended or reason=="headroom" or (incident and incident())), interrupted=reason=="capture_error")
         if raw.is_file() and not raw.is_symlink():
             with raw.open("rb") as file:
                 os.fsync(file.fileno())

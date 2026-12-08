@@ -38,6 +38,78 @@ def wait_for(predicate, seconds=5):
 
 
 class MemrayLifecycleTests(unittest.TestCase):
+    def test_automatic_window_covers_growth_during_next_window_admission_pause(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            current = healthy()
+            started = threading.Event()
+            output = []
+
+            def run():
+                output.append(profiler.capture_profile(
+                    5, False, path, threading.Event(),
+                    on_checkpoint=lambda _: started.set(), automatic=True))
+
+            with patch.object(profiler, "memory_headroom", side_effect=lambda: dict(current)):
+                thread = threading.Thread(target=run)
+                thread.start()
+                try:
+                    self.assertTrue(started.wait(5))
+                    current["available_kib"] = 1622 * 1024
+                    initial_deadline = time.monotonic() + 5.5
+                    while time.monotonic() < initial_deadline:
+                        time.sleep(.02)
+                    retained = allocate()
+                    current["rss_kib"] += 160 * 1024
+                    current["available_kib"] = healthy()["available_kib"]
+                    thread.join(10)
+                    self.assertFalse(thread.is_alive())
+                    result = output[0]
+                    self.assertEqual(result["status"], "complete")
+                    self.assertTrue(result["pressure_extended"])
+                    row = next(x for x in result["peak"]["integrations"]
+                               if x["integration"] == "custom:known_owner")
+                    self.assertGreaterEqual(row["bytes"], len(retained))
+                    self.assertEqual(json.loads((path / result["file"]).read_text()), result)
+                finally:
+                    current["available_kib"] = 0
+                    thread.join(10)
+
+    def test_pressure_window_stops_at_original_safety_limits(self):
+        for crosses_limit in (False, True):
+            with self.subTest(crosses_limit=crosses_limit), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp)
+                current = healthy()
+                started = threading.Event()
+                output = []
+
+                def run():
+                    output.append(profiler.capture_profile(
+                        5, False, path, threading.Event(),
+                        on_checkpoint=lambda _: started.set(), automatic=True))
+
+                with patch.object(profiler, "memory_headroom", side_effect=lambda: dict(current)), \
+                     patch.object(profiler, "PRESSURE_EXTENSION_SECONDS", 1):
+                    thread = threading.Thread(target=run)
+                    thread.start()
+                    try:
+                        self.assertTrue(started.wait(5))
+                        current["available_kib"] = 1622 * 1024
+                        if crosses_limit:
+                            time.sleep(5.4)
+                            current["rss_kib"] += 221 * 1024
+                        thread.join(10)
+                        self.assertFalse(thread.is_alive())
+                        result = output[0]
+                        self.assertTrue(result["pressure_extended"])
+                        self.assertEqual(result["stop_reason"],
+                                         "headroom" if crosses_limit else "pressure_extension_limit")
+                        self.assertEqual(result["status"], "analysis_deferred")
+                        self.assertLess(result["elapsed_seconds"], 6.6)
+                    finally:
+                        current["available_kib"] = 0
+                        thread.join(10)
+
     def test_file_stop_and_existing_tracker_preservation(self):
         import memray
         with tempfile.TemporaryDirectory() as tmp, patch.object(profiler, "memory_headroom", side_effect=healthy):

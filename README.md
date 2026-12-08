@@ -1,6 +1,6 @@
 # hass-profiler
 
-## HASS Profiler 0.4.1 — Memray allocation recording and Heapy census
+## HASS Profiler 0.4.2 — Memray allocation recording and Heapy census
 
 Install **HASS Profiler** as a custom integration using HACS/Marketplace: add this repository (`https://github.com/ehendrix23/hass-profiler`) in the Integration category, download the release, restart Core when required by the integration loader, then add HASS Profiler in Settings > Devices & Services. The native integration needs neither a Supervisor App nor Pyscript, and reads Linux process/host measurements without Glances or REST polling. For upgrades from 0.3.1, disable automatic profiling in the existing integration options before updating and restarting. Validate a short manual Memray capture without a heap census while Core has sufficient headroom, then re-enable automatic recording. This avoids enabling the new rolling recorder during the initial upgrade startup.
 
@@ -11,6 +11,8 @@ The process memory metric is current Core RSS plus its swapped pages, in MiB, no
 Version 0.4.0 retains the existing 150 MiB/60 seconds and 300 MiB/5 minutes growth thresholds, but now starts bounded 60-second automatic recordings on healthy samples before memory alarms. The thresholds classify incident windows. Manual cooldown/rate limits remain; routine automatic rollovers are exempt. Housekeeping runs at startup and every 24 hours, even without an incident, and exposes its result in `hass_profiler.status` and `status.json`. Existing config-entry options are preserved. Do not run competing automatic profilers.
 
 ## Attribution, safety and release validation
+
+Version 0.4.2 keeps an existing automatic recording open briefly when a replacement cannot start, without changing the running safety limits or recording retention.
 
 Version 0.4.1 corrects a production-specific analyzer import failure: the Python 3.14 subprocess already reserved approximately 1 GiB of virtual address space with only about 12 MiB RSS. It now has a bounded 512 MiB additional address-space allowance above a verified startup baseline (maximum 2 GiB baseline), plus a parent-side 384 MiB sampled RSS guard. The prior failed recording is eligible for one recovery attempt with the new analyzer version. The corrected analyzer was verified directly against that preserved production recording without a heap census.
 
