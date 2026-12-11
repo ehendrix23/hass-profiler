@@ -8,7 +8,7 @@ from .detector import Sample
 
 PROC = Path("/proc")
 MEM_KEYS = {"MemTotal", "MemAvailable", "MemFree", "SwapTotal", "SwapFree"}
-PROCESS_KEYS = {"VmRSS", "VmSwap", "RssAnon", "RssFile"}
+PROCESS_KEYS = {"VmRSS", "VmSwap", "RssAnon", "RssFile", "RssShmem"}
 
 
 def read_numbers(path: Path, keys: set[str]) -> dict[str, int]:
@@ -38,7 +38,8 @@ def memory_headroom(root: Path = PROC) -> dict[str, int | None]:
     host, process = native_metrics(root)
     return {"available_kib": host["MemAvailable"], "swap_free_kib": host["SwapFree"],
             "rss_kib": process["VmRSS"], "process_swap_kib": process["VmSwap"],
-            "anonymous_kib": process.get("RssAnon"), "file_kib": process.get("RssFile")}
+            "anonymous_kib": process.get("RssAnon"), "file_kib": process.get("RssFile"),
+            "shmem_kib": process.get("RssShmem")}
 
 
 class LinuxSampler:

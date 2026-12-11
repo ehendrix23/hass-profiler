@@ -16,7 +16,7 @@ from . import profiler
 from .telemetry import LinuxSampler
 
 LOG = logging.getLogger(__name__)
-VERSION = "0.4.2"
+VERSION = "0.4.3"
 GROWTH_FLAGS = {"rapid_60s", "rapid_5min", "rising_high_core"}
 REPORT_NAME = re.compile(r"core-profile-[0-9]{1,24}\.json")
 RATE_WINDOW = 300
@@ -447,6 +447,18 @@ class Runtime:
         ranking = (result.get("allocation") or {}).get("integrations") or []
         if ranking:
             outcome.update(top_integration=ranking[0]["integration"], top_bytes=ranking[0]["bytes"])
+        # Keep bounded evidence in the incident journal even after report rotation.
+        evidence = result.get("attribution_evidence")
+        if evidence is not None:
+            outcome["attribution_evidence"] = evidence
+        if result.get("memray_residency") is not None:
+            outcome["memray_residency"] = result["memray_residency"]
+        if result.get("headroom_stop") is not None:
+            outcome["headroom_stop"] = result["headroom_stop"]
+        peak = result.get("peak") or {}
+        for key in ("integrations", "unattributed_native_sites"):
+            if peak.get(key):
+                outcome["peak_" + key] = peak[key][:3]
         census = result.get("census") or {}
         if census:
             outcome.update(census_status=census["status"], census_heap_bytes=census.get("heap_bytes"),

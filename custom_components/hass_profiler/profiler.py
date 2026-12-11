@@ -19,9 +19,9 @@ from .memray_analysis import integration_owner
 from .telemetry import memory_headroom, read_numbers
 
 CAPTURE_LOCK = threading.Lock()
-PROFILE_VERSION = "0.4.2"
+PROFILE_VERSION = "0.4.3"
 # Only change when the analyzer itself changes.
-ANALYSIS_VERSION = "0.4.1"
+ANALYSIS_VERSION = "0.4.3"
 LOG = logging.getLogger(__name__)
 MIB = 1024 * 1024
 MAX_REPORT_BYTES = 65536
@@ -66,11 +66,18 @@ def can_start(headroom):
             and 0 < headroom["rss_kib"] < 2800 * 1024)
 
 
+def continuation_failures(headroom, baseline):
+    checks = (
+        ("available", headroom["available_kib"] >= 1200 * 1024),
+        ("swap_free", headroom["swap_free_kib"] >= 600 * 1024),
+        ("rss_limit", headroom["rss_kib"] < 3000 * 1024),
+        ("rss_growth", headroom["rss_kib"] - baseline["rss_kib"] <= 220 * 1024),
+    )
+    return [name for name, passed in checks if not passed]
+
+
 def can_continue(headroom, baseline):
-    return (headroom["available_kib"] >= 1200 * 1024
-            and headroom["swap_free_kib"] >= 600 * 1024
-            and headroom["rss_kib"] < 3000 * 1024
-            and headroom["rss_kib"] - baseline["rss_kib"] <= 220 * 1024)
+    return not continuation_failures(headroom, baseline)
 
 
 def can_heap(headroom):
@@ -280,7 +287,17 @@ def _analyze_raw(raw, cancel):
                             rss = read_numbers(Path(f"/proc/{proc.pid}/status"), {"VmRSS"}).get("VmRSS")
                         except (OSError, ValueError):
                             rss = None
-                        if proc.poll() is None and (rss is None or rss > ANALYSIS_RSS_LIMIT_KIB):
+                        if rss is None and proc.poll() is None:
+                            # Linux can remove VmRSS just before the exit
+                            # becomes waitable. Prefer a completed result,
+                            # but fail closed if the child is still present.
+                            try:
+                                output, _ = proc.communicate(timeout=.025)
+                                break
+                            except subprocess.TimeoutExpired:
+                                proc.kill(); proc.communicate()
+                                return None, "analysis_rss_unavailable"
+                        if rss is not None and rss > ANALYSIS_RSS_LIMIT_KIB and proc.poll() is None:
                             proc.kill(); proc.communicate()
                             return None, "analysis_rss_budget"
             if proc.returncode or len(output)>MAX_REPORT_BYTES:
@@ -296,6 +313,33 @@ def _analyze_raw(raw, cancel):
         finally:
             if proc.poll() is None:
                 proc.kill(); proc.communicate()
+
+
+def _process_bytes(sample):
+    return (sample["rss_kib"] + sample["process_swap_kib"]) * 1024
+
+
+def _attribution_evidence(meta, analysis):
+    """Compare process residency with peak *tracked* live allocation bytes.
+
+    These are different measurements, not exact byte accounting. Even all
+    tracked allocations being resident cannot explain growth above their peak.
+    No integration is inferred from a telemetry discrepancy.
+    """
+    baseline, observed = meta.get("before"), meta.get("process_high_water")
+    if baseline is None or observed is None:
+        return None
+    sample = observed["sample"]
+    growth = max(0, _process_bytes(sample) - _process_bytes(baseline))
+    tracked = analysis["peak"]["total_bytes"] if analysis else None
+    deltas = {}
+    for key in ("rss_kib", "process_swap_kib", "anonymous_kib", "file_kib", "shmem_kib"):
+        if baseline.get(key) is not None and sample.get(key) is not None:
+            deltas[key.removesuffix("_kib") + "_delta_bytes"] = (sample[key] - baseline[key]) * 1024
+    return {"sampled_at": observed["sampled_at"], "process_growth_bytes": growth,
+            "tracked_allocation_peak_bytes": tracked,
+            "growth_above_tracked_peak_bytes": max(0, growth - tracked) if tracked is not None else None,
+            **deltas}
 
 
 def _finalize_meta(directory, path, meta, cancel):
@@ -314,12 +358,17 @@ def _finalize_meta(directory, path, meta, cancel):
               "peak": analysis["peak"] if analysis else None,
               "native_traces": analysis["native_traces"] if analysis else None,
               "raw_bytes": raw.stat().st_size if raw.is_file() and not raw.is_symlink() else 0}
+    if analysis and analysis.get("memray_residency") is not None:
+        result["memray_residency"] = analysis["memray_residency"]
     if meta.get("before") and meta.get("after"):
         before, after = meta["before"], meta["after"]
         delta = ((after["rss_kib"]+after["process_swap_kib"])-(before["rss_kib"]+before["process_swap_kib"]))*1024
         result["rss_plus_swap_delta_bytes"] = delta
         if analysis is not None:
             result["recorded_retained_minus_process_delta_bytes"] = analysis["allocation"]["total_bytes"]-delta
+    evidence = _attribution_evidence(meta, analysis)
+    if evidence is not None:
+        result["attribution_evidence"] = evidence
     report_name = meta.get("report_file")
     if not isinstance(report_name, str) or not REPORT_NAME.fullmatch(report_name):
         report_name = None
@@ -481,6 +530,7 @@ def capture_profile(seconds, include_census, directory: Path, cancel: threading.
         started = time.monotonic()
         reason = "duration"
         pressure_extended = False
+        process_high_water = {"sampled_at": meta["started_at"], "sample": before}
         try:
             with memray.Tracker(destination=memray.FileDestination(raw, compress_on_exit=False),
                                 native_traces=True, trace_python_allocators=False,
@@ -501,8 +551,13 @@ def capture_profile(seconds, include_census, directory: Path, cancel: threading.
                         reason = "cancelled"
                         break
                     current = memory_headroom()
-                    if not can_continue(current, before):
+                    sampled_at = time.time()
+                    if _process_bytes(current) > _process_bytes(process_high_water["sample"]):
+                        process_high_water = {"sampled_at": sampled_at, "sample": current}
+                    guards = continuation_failures(current, before)
+                    if guards:
                         reason = "headroom"
+                        meta["headroom_stop"] = {"sampled_at": sampled_at, "sample": current, "guards": guards}
                         break
                     if raw.stat().st_size >= RAW_STOP_BYTES:
                         reason = "file_budget"
@@ -526,7 +581,7 @@ def capture_profile(seconds, include_census, directory: Path, cancel: threading.
         after = memory_headroom()
         meta.update(phase="pending", finished_at=time.time(), after=after,
                     elapsed_seconds=round(time.monotonic()-started,3), stop_reason=reason,
-                    pressure_extended=pressure_extended,
+                    process_high_water=process_high_water, pressure_extended=pressure_extended,
                     incident=bool(pressure_extended or reason=="headroom" or (incident and incident())), interrupted=reason=="capture_error")
         if raw.is_file() and not raw.is_symlink():
             with raw.open("rb") as file:

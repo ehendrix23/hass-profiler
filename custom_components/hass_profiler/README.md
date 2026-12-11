@@ -1,4 +1,4 @@
-## Native HASS Profiler — 0.4.2
+## Native HASS Profiler — 0.4.3
 
 HASS Profiler runs directly inside Home Assistant Core and requires Linux procfs and HA 2026.11 or newer. It uses pinned Memray 1.21.0 and Guppy3 3.1.7 instead of custom heap traversal. No Pyscript, add-on, privilege changes, debugger injection, or automatic Core restart is used by the profiler. For an upgrade, first disable automatic profiling, install the release and restart Core; validate a short manual Memray capture before enabling rolling recording. Leave heap census off during initial production activation.
 
@@ -31,3 +31,26 @@ uv run --no-project --python 3.14 --with 'homeassistant==2026.11.3' --with 'memr
 ```
 
 See `experiments/README.md` for the engine and rollover tests. macOS tests replace the Linux procfs boundary only; actual engine libraries, HA service paths, disk persistence and interrupted-process recovery execute. The 20-test regression also passed in the official HA 2026.11.3 x86-64/musl container running Python 3.14.10 on the Mac's Docker Linux VM. This verifies the target user-space engines and test paths under CPU emulation, not the long-running overhead on a native HAOS host. The rejected 0.3.2 custom census is not active.
+
+### Recorded allocations and process growth are separate measurements
+
+On Linux, a report includes the highest RSS-plus-process-swap sample seen
+by the existing recording-loop samples and its anonymous, file, and shared
+memory changes. This is a sampled maximum, not a guarantee that a short
+peak was observed. The incident journal keeps the comparison and bounded
+peak allocation rankings even when the ordinary report rotates.
+
+Memray's high-water mark is for *tracked live allocations*, not process
+RSS. Bytes of process growth above that tracked peak are evidence of a
+measurement gap, not evidence against or for a particular integration. For
+example, bringing already reserved pages into RAM can raise RSS without a
+new allocation event. A failed analysis has no tracked peak, not a zero
+tracked peak. The existing end-of-window retained totals answer a different
+question and can be near zero when a real peak unwinds before the window
+ends.
+
+The analyzer also keeps the first and highest-RSS samples from Memray's
+existing 100 ms RSS/heap snapshots, with tracked heap at the **same**
+timestamp. It does not enable new production sampling. The Linux-only
+`experiments/residency_replay.py` exercises prior-window mapping ownership
+on synthetic workloads; it is not called by the integration.

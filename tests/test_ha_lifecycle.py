@@ -62,6 +62,7 @@ class HomeAssistantLifecycleTests(unittest.IsolatedAsyncioTestCase):
                         "seconds": 5, "include_census": True}, blocking=True, return_response=True)
                     self.assertEqual(response["status"], "complete")
                     self.assertTrue(response["trace_stopped"])
+                    self.assertIsNotNone(response["attribution_evidence"]["tracked_allocation_peak_bytes"])
                     self.assertEqual(json.loads((path/response["file"]).read_text()), response)
                     measured = response["census"]["root_dominated_bytes"]
                     self.assertEqual(response["census"]["method"], "heapy_absolute_heap")

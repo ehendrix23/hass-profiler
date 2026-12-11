@@ -68,12 +68,33 @@ def summarize_records(records):
                           for (domain, file, line), size in sites.most_common(30)]}
 
 
+def summarize_residency(snapshots):
+    """Keep only aligned samples, not the full series or new live probes."""
+    first = peak = None
+    count = 0
+    for sample in snapshots:
+        count += 1
+        if first is None:
+            first = sample
+        if peak is None or sample.rss > peak.rss:
+            peak = sample
+    if peak is None:
+        return None
+
+    def fields(sample):
+        return {"timestamp_ms": sample.time, "rss_bytes": sample.rss,
+                "tracked_heap_bytes": sample.heap}
+
+    return {"sample_count": count, "first": fields(first), "at_rss_peak": fields(peak)}
+
+
 def analyze(path: Path):
     import memray
     with memray.FileReader(path) as reader:
         return {"allocation": summarize_records(reader.get_leaked_allocation_records()),
                 "peak": summarize_records(reader.get_high_watermark_allocation_records()),
-                "native_traces": reader.metadata.has_native_traces}
+                "native_traces": reader.metadata.has_native_traces,
+                "memray_residency": summarize_residency(reader.get_memory_snapshots())}
 
 
 def configure_limits():

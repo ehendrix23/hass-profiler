@@ -11,5 +11,5 @@
   "issue_tracker": "https://github.com/ehendrix23/hass-profiler/issues",
   "requirements": ["memray==1.21.0", "guppy3==3.1.7"],
   "single_config_entry": true,
-  "version": "0.4.2"
+  "version": "0.4.3"
 }

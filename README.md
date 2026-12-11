@@ -1,6 +1,6 @@
 # hass-profiler
 
-## HASS Profiler 0.4.2 — Memray allocation recording and Heapy census
+## HASS Profiler 0.4.3 — Memray allocation recording and Heapy census
 
 Install **HASS Profiler** as a custom integration using HACS/Marketplace: add this repository (`https://github.com/ehendrix23/hass-profiler`) in the Integration category, download the release, restart Core when required by the integration loader, then add HASS Profiler in Settings > Devices & Services. The native integration needs neither a Supervisor App nor Pyscript, and reads Linux process/host measurements without Glances or REST polling. For upgrades from 0.3.1, disable automatic profiling in the existing integration options before updating and restarting. Validate a short manual Memray capture without a heap census while Core has sufficient headroom, then re-enable automatic recording. This avoids enabling the new rolling recorder during the initial upgrade startup.
 
@@ -11,6 +11,8 @@ The process memory metric is current Core RSS plus its swapped pages, in MiB, no
 Version 0.4.0 retains the existing 150 MiB/60 seconds and 300 MiB/5 minutes growth thresholds, but now starts bounded 60-second automatic recordings on healthy samples before memory alarms. The thresholds classify incident windows. Manual cooldown/rate limits remain; routine automatic rollovers are exempt. Housekeeping runs at startup and every 24 hours, even without an incident, and exposes its result in `hass_profiler.status` and `status.json`. Existing config-entry options are preserved. Do not run competing automatic profilers.
 
 ## Attribution, safety and release validation
+
+Version 0.4.3 records the sampled process high-water mark, tracked heap at Memray's RSS peak, bounded peak attribution, and the exact sample and guards that stopped a recording. These measurements distinguish new tracked allocations from resident-memory growth the current window cannot attribute. It does not add production sampling, relax safety limits, or change normal rotation. If rollback is needed, download v0.4.2 in Marketplace and restart Core; preserve the diagnostic directory.
 
 Version 0.4.2 keeps an existing automatic recording open briefly when a replacement cannot start, without changing the running safety limits or recording retention.
 
