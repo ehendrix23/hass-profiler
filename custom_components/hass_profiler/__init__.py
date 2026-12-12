@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -15,10 +16,16 @@ if TYPE_CHECKING:
 DOMAIN = "hass_profiler"
 
 
-def _create_runtime(config_path: str, settings: Settings, root_provider=None) -> Runtime:
+def _create_runtime(config_path: str, settings: Settings, root_provider=None, oom_context=None) -> Runtime:
     share = Path("/share")
     directory = share / "Logs" / DOMAIN.replace("_", "-") if share.is_dir() else Path(config_path) / "hass-profiler-diagnostics"
-    return Runtime(directory, settings, root_provider)
+    if oom_context is None:
+        return Runtime(directory, settings, root_provider)
+    from .oom_startup import OomRecovery
+    from .fault_collector import FaultStore
+    identity, retrieve = oom_context
+    return Runtime(directory, settings, root_provider, oom_recovery=OomRecovery(
+        directory,identity,retrieve,fault_store=FaultStore(directory)))
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -34,9 +41,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         raise HomeAssistantError("Only one HASS Profiler instance can run")
     settings = Settings(**{**entry.data, **entry.options})
     try:
-        runtime = await hass.async_add_executor_job(_create_runtime, hass.config.config_dir, settings,
-                                                   lambda: request_roots(hass))
-    except (OSError, ValueError) as err:
+        if os.environ.get("SUPERVISOR_SOCKET") or os.environ.get("SUPERVISOR_TOKEN"):
+            from homeassistant.components.hassio import get_supervisor_client
+            from .oom_startup import collect_identity, make_retriever
+            identity = await collect_identity(hass)
+            retrieve = make_retriever(get_supervisor_client(hass), hass.loop)
+            runtime = await hass.async_add_executor_job(_create_runtime, hass.config.config_dir, settings,
+                                                        lambda: request_roots(hass), (identity, retrieve))
+        else:
+            runtime = await hass.async_add_executor_job(_create_runtime, hass.config.config_dir, settings,
+                                                        lambda: request_roots(hass))
+    except (OSError, ValueError, RuntimeError) as err:
         raise ConfigEntryNotReady("Native diagnostic storage unavailable") from err
     hass.data[DOMAIN] = runtime
     entry.runtime_data = runtime
@@ -51,7 +66,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         return await hass.async_add_executor_job(runtime.status)
 
     async def shutdown(event):
-        await hass.async_add_executor_job(runtime.stop)
+        await hass.async_add_executor_job(runtime.stop, True)
 
     try:
         async_register_admin_service(

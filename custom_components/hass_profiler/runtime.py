@@ -16,7 +16,7 @@ from . import profiler
 from .telemetry import LinuxSampler
 
 LOG = logging.getLogger(__name__)
-VERSION = "0.4.3"
+VERSION = "0.4.4"
 GROWTH_FLAGS = {"rapid_60s", "rapid_5min", "rising_high_core"}
 REPORT_NAME = re.compile(r"core-profile-[0-9]{1,24}\.json")
 RATE_WINDOW = 300
@@ -101,10 +101,21 @@ class Runtime:
     event loop. stop() prevents further requests, cancels capture cooperatively
     and joins both workers before returning.
     """
-    def __init__(self, directory: Path, settings: Settings, root_provider=None):
+    def __init__(self, directory: Path, settings: Settings, root_provider=None, *, oom_recovery=None):
         self.directory = directory
         self.settings = settings
         self.root_provider = root_provider
+        self.oom_recovery = oom_recovery
+        self.oom_reconciliation_blocked = False
+        # Journal construction itself prunes old evidence. Reconcile before
+        # constructing it or exposing any service that can dispatch capture.
+        if oom_recovery is not None:
+            oom_recovery.startup()
+        self.fault_collector = None
+        if oom_recovery is not None and oom_recovery.fault_store is not None:
+            from .fault_collector import FaultCollector
+            self.fault_collector=FaultCollector(oom_recovery.fault_store,oom_recovery.identity,
+                                               settings.automatic_memory_profiling)
         self.lock = threading.RLock()
         self.stopping = threading.Event()
         self.stopped = threading.Event()
@@ -187,7 +198,9 @@ class Runtime:
                 "profile_worker_mode": self.active_mode if self.active is not None and not self.active.done() else None,
                 "automatic_window_seconds": AUTO_SECONDS,
                 "recovery_last": list(self.recovery_last),
-                "housekeeping": dict(self.housekeeping)}
+                "housekeeping": dict(self.housekeeping),
+                **({"fault_sampler":dict(self.fault_collector.state)} if self.fault_collector else {}),
+                **({"oom_evidence":self.oom_recovery.status()} if self.oom_recovery else {})}
 
     def status(self) -> dict:
         with self.lock:
@@ -212,12 +225,15 @@ class Runtime:
 
     def _housekeep_locked(self):
         """Run due maintenance without touching a profile being written."""
-        if time.monotonic() < self.next_housekeeping:
+        if self.oom_reconciliation_blocked or time.monotonic() < self.next_housekeeping:
             return
         if self.active is not None and not self.active.done():
             return
         now = time.time()
         try:
+            if self.oom_recovery is not None:
+                from .oom_evidence import prune_archives
+                self.oom_recovery.archive_stats = prune_archives(self.directory)
             if not self.detector.journal.prune(now):
                 raise ValueError("incident retention limit could not be enforced")
             result = profiler.prune_reports(self.directory, now)
@@ -244,10 +260,40 @@ class Runtime:
             self.monitor_wake.clear()
             with self.lock:
                 if not self.stopping.is_set():
-                    self._housekeep_locked()
+                    if (self.oom_recovery is not None and (self.oom_recovery.retry_due()
+                            or (self.oom_reconciliation_blocked and time.monotonic() >= self.oom_recovery.next_retry))
+                            and not self.manual_pending and (self.active is None or self.active.done())):
+                        try:
+                            self.oom_recovery.reconcile()
+                            self.oom_reconciliation_blocked = False
+                        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+                            self.storage_ok = False
+                            self.oom_reconciliation_blocked = True
+                            self.oom_recovery.next_retry = time.monotonic()+60
+                            LOG.warning("OOM reconciliation failed; new captures disabled")
+                    if not self.oom_reconciliation_blocked:
+                        self._housekeep_locked()
+                blocked = self.oom_reconciliation_blocked
+                if blocked:
+                    self._write_status_locked()
+            if blocked:
+                # Journal append itself can prune. Do not enter any ordinary
+                # evidence-writing path until the failed transaction resolves.
+                self.monitor_wake.wait(INTERVAL)
+                continue
             try:
+                fault_context=None
+                if self.fault_collector is not None:
+                    try:fault_context=self.fault_collector.tick()
+                    except Exception as exc:
+                        # Optional fault diagnostics must not disable existing
+                        # memory telemetry, Memray or the incident state machine.
+                        LOG.warning("Fault sampler failed: %s",type(exc).__name__)
+                        self.fault_collector.state={"status":"collector_failed"}
                 sample = self.sampler.read()
                 self.observe(sample, time.time())
+                if fault_context is not None:
+                    self._record_fault_context(fault_context)
             except (OSError, ValueError, RuntimeError):
                 with self.lock:
                     try:
@@ -266,13 +312,34 @@ class Runtime:
                     self.next_recovery = time.monotonic()+60
             self.monitor_wake.wait(INTERVAL)
 
+    def _record_fault_context(self,context):
+        """Persist fault bursts even when the 15-second RSS sample missed them."""
+        with self.lock:
+            if self.stopping.is_set() or self.oom_reconciliation_blocked:return
+            # Sample counts are activity evidence, not an estimate of RSS bytes.
+            burst=context["minor_samples"]>=64 or context["major_samples"]>=16
+            if self.detector.journal.active is None and not burst:return
+            if self.detector.journal.active is None:
+                self.detector.transition(time.time(),{"sampled_fault_burst"})
+            self.detector.record({**context,"ts":time.time(),"memray_stop_reason":self.last.get("stop_reason")})
+
     def _recover(self):
+        if self.oom_reconciliation_blocked:
+            return
         try:
-            results = profiler.recover_pending(self.directory, self.stopping, limit=1)
+            if self.oom_recovery is not None:
+                from .oom_evidence import recover_archived
+                results = recover_archived(self.directory, self.stopping, limit=1)
+            else:
+                results = []
+            if not results:
+                results = profiler.recover_pending(self.directory, self.stopping, limit=1)
             if results:
                 with self.lock:
                     self.recovery_last = [{"file": x.get("file"), "raw_file": x.get("raw_file"),
-                                           "status": x.get("status"), "interrupted": x.get("interrupted")}
+                                           "status": x.get("status"), "interrupted": x.get("interrupted"),
+                                           **({"archive": "oom-evidence/oom-"+x["oom_event_id"]}
+                                              if x.get("oom_event_id") else {})}
                                           for x in results]
                     self._write_status_locked(force=True)
         except Exception:
@@ -280,7 +347,7 @@ class Runtime:
 
     def observe(self, sample: Sample, now: float) -> Future | None:
         with self.lock:
-            if self.stopping.is_set():
+            if self.stopping.is_set() or self.oom_reconciliation_blocked:
                 return None
             if not self.detector.feed(sample, now):
                 return None
@@ -431,7 +498,8 @@ class Runtime:
         try:
             result = profiler.capture_profile(seconds, include_census, self.directory, cancel,
                                               self.root_provider, self._publish_checkpoint, automatic,
-                                              incident.is_set)
+                                              incident.is_set,
+                                              session_id=self.oom_recovery.session_id if self.oom_recovery else None)
             status = result.get("status")
             if result.get("file") and not verified_report(self.directory, result):
                 result = {"status": "report_unverified"}
@@ -453,10 +521,22 @@ class Runtime:
             outcome["attribution_evidence"] = evidence
         if result.get("memray_residency") is not None:
             outcome["memray_residency"] = result["memray_residency"]
+        aligned = result.get("rss_peak_allocations")
+        if aligned is not None:
+            # Keep the actual RSS-aligned ranking in the incident journal, not
+            # only in an ordinary report that can rotate within an hour.
+            outcome["rss_peak_allocations"] = {
+                key: aligned[key] for key in ("status", "attribution_status", "timestamp_ms", "total_bytes",
+                    "rss_growth_bytes", "rss_growth_above_tracked_bytes", "unattributed_bytes",
+                    "tracked_heap_bytes", "decoded_bytes") if key in aligned
+            }
+            for key in ("integrations", "unattributed_native_sites", "unattributed_python_sites"):
+                if aligned.get(key):
+                    outcome["rss_peak_allocations"][key] = aligned[key][:3]
         if result.get("headroom_stop") is not None:
             outcome["headroom_stop"] = result["headroom_stop"]
         peak = result.get("peak") or {}
-        for key in ("integrations", "unattributed_native_sites"):
+        for key in ("integrations", "unattributed_native_sites", "unattributed_python_sites"):
             if peak.get(key):
                 outcome["peak_" + key] = peak[key][:3]
         census = result.get("census") or {}
@@ -494,8 +574,10 @@ class Runtime:
             self._recover()
         return result
 
-    def stop(self):
+    def stop(self, shutdown_observed=False):
         with self.lock:
+            if shutdown_observed and self.oom_recovery is not None:
+                self.oom_recovery.shutdown_observed = True
             first = not self.stopping.is_set()
             self.stopping.set()
             self.monitor_wake.set()
@@ -509,6 +591,7 @@ class Runtime:
             if monitor is not None:
                 monitor.join()
             self.worker.shutdown(wait=True, cancel_futures=False)
+            if self.fault_collector is not None:self.fault_collector.stop()
             with self.lock:
                 self.detector.journal.close()
                 self._write_status_locked(force=True)

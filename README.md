@@ -1,8 +1,21 @@
 # hass-profiler
 
-## HASS Profiler 0.4.3 — Memray allocation recording and Heapy census
+## HASS Profiler 0.4.4 candidate — allocation and resident-fault diagnostics
 
-Install **HASS Profiler** as a custom integration using HACS/Marketplace: add this repository (`https://github.com/ehendrix23/hass-profiler`) in the Integration category, download the release, restart Core when required by the integration loader, then add HASS Profiler in Settings > Devices & Services. The native integration needs neither a Supervisor App nor Pyscript, and reads Linux process/host measurements without Glances or REST polling. For upgrades from 0.3.1, disable automatic profiling in the existing integration options before updating and restarting. Validate a short manual Memray capture without a heap census while Core has sufficient headroom, then re-enable automatic recording. This avoids enabling the new rolling recorder during the initial upgrade startup.
+The 0.4.4 development candidate adds RSS-peak-aligned allocation rankings,
+kernel-confirmed OOM retention and an independent bounded page-fault recorder.
+On supported supervised x86-64 CPython 3.14.10 builds, the recorder identifies
+sampled fault execution context even when Memray has stopped for safety. It
+requires the matching **HASS Profiler Evidence Custodian** App from this
+repository's App store. Missing custody or an unsupported build is explicit
+in the `fault_sampler` status; existing Memray diagnostics remain available.
+No host mounts, new Core privileges, or relaxed Memray safety limits are needed.
+
+This is a local candidate, not a published or deployed release. See the
+component README and `experiments/PEAK_ACCEPTANCE.md` for acceptance receipts,
+deployment ordering, sampling limitations, and remaining validation boundaries.
+
+Install **HASS Profiler** as a custom integration using HACS/Marketplace: add this repository (`https://github.com/ehendrix23/hass-profiler`) in the Integration category, download the release, restart Core when required by the integration loader, then add HASS Profiler in Settings > Devices & Services. The existing allocation profiler needs neither a Supervisor App nor Pyscript and reads Linux process/host measurements without Glances or REST polling. The additional 0.4.4 fault recorder requires the matching Evidence Custodian App. For a supervised upgrade, first install and start that App from this repository's App store, then upgrade the integration; preserve existing diagnostic files. Validate identity, `fault_sampler.status=active`, custody registration, durable checkpoint and normal Memray status. For rollback, disable automatic profiling and reinstall the prior integration release before stopping the custodian; retain the protected evidence directories. Do not delete the App while it holds unreconciled crash maps.
 
 The process memory metric is current Core RSS plus its swapped pages, in MiB, not container working set. CPU telemetry measures process CPU seconds over wall time (100% represents one logical CPU). CPU stack profiling remains outside this release. The native worker runs inside Core, so it stops when Core exits; persisted reports and raw interrupted recordings survive. On HAOS it writes `/share/Logs/hass-profiler/` (otherwise `hass-profiler-diagnostics/` in the configuration directory).
 

@@ -19,9 +19,9 @@ from .memray_analysis import integration_owner
 from .telemetry import memory_headroom, read_numbers
 
 CAPTURE_LOCK = threading.Lock()
-PROFILE_VERSION = "0.4.3"
+PROFILE_VERSION = "0.4.4"
 # Only change when the analyzer itself changes.
-ANALYSIS_VERSION = "0.4.3"
+ANALYSIS_VERSION = "0.4.4"
 LOG = logging.getLogger(__name__)
 MIB = 1024 * 1024
 MAX_REPORT_BYTES = 65536
@@ -235,6 +235,11 @@ def prune_recordings(directory, reserve=0, preserve=None):
     for _, modified, path, size, meta in sorted(files, key=lambda x:(x[0],x[1],x[2].name)):
         if path.name == preserve:
             continue
+        hold = meta.get("oom_hold_until") if meta else None
+        # Unconfirmed evidence receives only a bounded temporary hold, never
+        # the permanent protection of a confirmed OOM archive.
+        if type(hold) in (int, float) and now < hold <= now+86400 and size <= MAX_RAW_BYTES:
+            continue
         if (modified < now-REPORT_RETENTION or size > MAX_RAW_BYTES or
                 total+reserve > MAX_RAW_TOTAL or count+(1 if reserve else 0) > MAX_RAW_FILES):
             path.unlink()
@@ -268,9 +273,31 @@ def _analyze_raw(raw, cancel):
     env["PYTHONPATH"] = package_parent
     # Bound stderr on disk in the child with RLIMIT_FSIZE rather than
     # buffering arbitrarily many parser warnings in the Core process.
-    with tempfile.TemporaryFile() as warnings:
-        proc = subprocess.Popen([sys.executable, str(Path(__file__).with_name("memray_analysis.py")), str(raw)],
-                                stdout=subprocess.PIPE, stderr=warnings, env=env)
+    with tempfile.TemporaryFile() as warnings, tempfile.TemporaryFile() as checkpoint:
+        proc = subprocess.Popen([sys.executable, str(Path(__file__).with_name("memray_analysis.py")), str(raw),
+                                 str(checkpoint.fileno())], stdout=subprocess.PIPE, stderr=warnings,
+                                env=env, pass_fds=(checkpoint.fileno(),))
+
+        def primary_or_failure(state):
+            # A peak-aligned temporal replay can be stopped by the original
+            # watchdog. Keep an already-completed primary decode in that case.
+            try:
+                checkpoint.seek(0)
+                data = checkpoint.read(MAX_REPORT_BYTES + 1)
+                if len(data) > MAX_REPORT_BYTES or not data:
+                    return None, state
+                primary = json.loads(data)
+                if (not isinstance(primary, dict) or not primary.get("native_traces")
+                        or not isinstance(primary.get("allocation"), dict)
+                        or not isinstance(primary.get("peak"), dict)
+                        or not isinstance(primary.get("memray_residency"), dict)):
+                    return None, state
+                primary["rss_peak_allocations"] = {"status": state}
+                warnings.seek(0)
+                return primary, "reader_warning" if warnings.read(1) else "complete"
+            except (OSError, ValueError):
+                return None, state
+
         deadline = time.monotonic()+ANALYSIS_SECONDS
         try:
             while True:
@@ -281,7 +308,7 @@ def _analyze_raw(raw, cancel):
                     unsafe = not can_continue(memory_headroom(), baseline)
                     if cancel.is_set() or unsafe or time.monotonic() >= deadline:
                         proc.kill(); proc.communicate()
-                        return None, "deferred" if cancel.is_set() or unsafe else "analysis_timeout"
+                        return primary_or_failure("deferred" if cancel.is_set() or unsafe else "analysis_timeout")
                     if sys.platform.startswith("linux") and proc.poll() is None:
                         try:
                             rss = read_numbers(Path(f"/proc/{proc.pid}/status"), {"VmRSS"}).get("VmRSS")
@@ -296,20 +323,20 @@ def _analyze_raw(raw, cancel):
                                 break
                             except subprocess.TimeoutExpired:
                                 proc.kill(); proc.communicate()
-                                return None, "analysis_rss_unavailable"
+                                return primary_or_failure("analysis_rss_unavailable")
                         if rss is not None and rss > ANALYSIS_RSS_LIMIT_KIB and proc.poll() is None:
                             proc.kill(); proc.communicate()
-                            return None, "analysis_rss_budget"
+                            return primary_or_failure("analysis_rss_budget")
             if proc.returncode or len(output)>MAX_REPORT_BYTES:
                 LOG.warning("Memray analyzer failed: exit=%s, output_bytes=%d", proc.returncode, len(output))
-                return None, "analysis_failed"
+                return primary_or_failure("analysis_failed")
             value = json.loads(output)
             if not isinstance(value, dict) or not value.get("native_traces"):
                 return None, "analysis_failed"
             warnings.seek(0)
             return value, "reader_warning" if warnings.read(1) else "complete"
         except (OSError, ValueError):
-            return None, "analysis_failed"
+            return primary_or_failure("analysis_failed")
         finally:
             if proc.poll() is None:
                 proc.kill(); proc.communicate()
@@ -342,7 +369,7 @@ def _attribution_evidence(meta, analysis):
             **deltas}
 
 
-def _finalize_meta(directory, path, meta, cancel):
+def _finalize_meta(directory, path, meta, cancel, *, archived=False):
     """Write a bounded report and then advance the durable raw metadata."""
     raw = path.with_suffix(".bin")
     analysis, state = _analyze_raw(raw, cancel)
@@ -360,6 +387,8 @@ def _finalize_meta(directory, path, meta, cancel):
               "raw_bytes": raw.stat().st_size if raw.is_file() and not raw.is_symlink() else 0}
     if analysis and analysis.get("memray_residency") is not None:
         result["memray_residency"] = analysis["memray_residency"]
+    if analysis and analysis.get("rss_peak_allocations") is not None:
+        result["rss_peak_allocations"] = analysis["rss_peak_allocations"]
     if meta.get("before") and meta.get("after"):
         before, after = meta["before"], meta["after"]
         delta = ((after["rss_kib"]+after["process_swap_kib"])-(before["rss_kib"]+before["process_swap_kib"]))*1024
@@ -373,7 +402,9 @@ def _finalize_meta(directory, path, meta, cancel):
     if not isinstance(report_name, str) or not REPORT_NAME.fullmatch(report_name):
         report_name = None
     result.pop("report_file", None)
-    result = persist_report(result, directory, report_name)
+    if "rss_peak_allocations" in result and len(json.dumps(result, separators=(",", ":"), allow_nan=False).encode()) > MAX_REPORT_BYTES - 128:
+        result["rss_peak_allocations"] = {"status": "report_budget"}
+    result = persist_report(result, directory, report_name, prune=not archived)
     meta.update(phase=result["phase"], analysis_status=state, analysis_version=ANALYSIS_VERSION, report_file=result["file"])
     _atomic_json(path, meta)
     return result
@@ -449,7 +480,7 @@ def prune_orphan_temporaries(directory):
     return removed
 
 
-def persist_report(result, directory, name=None):
+def persist_report(result, directory, name=None, *, prune=True):
     directory.mkdir(parents=True, exist_ok=True)
     if name is None:
         name = "core-profile-" + str(time.time_ns()) + ".json"
@@ -475,12 +506,13 @@ def persist_report(result, directory, name=None):
             os.close(fd)
     finally:
         temp.unlink(missing_ok=True)
-    prune_reports(directory, time.time(), preserve=dest)
+    if prune:
+        prune_reports(directory, time.time(), preserve=dest)
     return result
 
 def capture_profile(seconds, include_census, directory: Path, cancel: threading.Event,
                     root_provider=None, on_checkpoint=None, automatic=False,
-                    incident=None):
+                    incident=None, session_id=None):
     """Record real native and Python allocation paths before/through growth.
 
     No automated heap traversal. Only one process-wide tracker owned at a time.
@@ -524,6 +556,8 @@ def capture_profile(seconds, include_census, directory: Path, cancel: threading.
                 "requested_seconds": seconds, "before": before, "census": census,
                 "automatic": automatic, "interrupted": False, "incident": False,
                 "trace_python_allocators": False}
+        if session_id is not None:
+            meta["session_id"] = session_id
         if checkpoint is not None:
             meta["report_file"] = checkpoint["file"]
         _atomic_json(meta_path, meta)

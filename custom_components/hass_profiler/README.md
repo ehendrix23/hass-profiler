@@ -54,3 +54,119 @@ existing 100 ms RSS/heap snapshots, with tracked heap at the **same**
 timestamp. It does not enable new production sampling. The Linux-only
 `experiments/residency_replay.py` exercises prior-window mapping ownership
 on synthetic workloads; it is not called by the integration.
+
+### Development candidate: RSS-peak attribution (not a released version)
+
+For RSS growth of at least 64 MiB, the decoder additionally ranks tracked
+allocations alive at the observed RSS peak, using the existing Memray
+snapshot and temporal allocation intervals. The allocation totals must
+reconcile to the recorded tracked heap at that snapshot. This is separate
+from the largest tracked allocation peak. Neither ranking measures the
+physical residency of individual allocations. A complete temporal decode
+does not establish causation; unexplained growth remains explicitly marked
+as unresolved residency. Non-integration Python and native call sites are
+reported separately, without assigning them to an integration by guesswork.
+
+The optional ranking is limited to 8 KiB, and the existing report size,
+decoder time, headroom, and memory safeguards remain in place. The primary
+decode is checkpointed before the optional temporal replay, so a timeout or
+resource guard during replay can preserve the original allocation evidence.
+Normal windows below the growth threshold skip temporal replay. Compact
+RSS-peak rankings and their status are also written to the incident journal
+when an incident is recorded; this survives ordinary report rotation, not
+indefinite journal retention.
+
+### Development candidate: confirmed kernel OOM retention
+
+On supervised Home Assistant, startup resolves the Core incarnation using
+Linux boot ID, PID namespace and start ticks, the host D-Bus connection's
+host PID, and the full Docker container identity. Before ordinary journal
+and recording cleanup, query the previous boot's timestamped kernel log.
+Require a matching OOM victim and kill message in a bounded last-alive to
+next-start interval (at most 300 seconds); missing or ambiguous evidence
+does not establish a kill. No host privileges are added. Availability of
+these identity and journal interfaces was verified on HAOS 18.4 and
+Supervisor 2026.12.2. A short interval reduces PID-reuse ambiguity; it
+is not an independent host process-lifetime audit.
+
+`oom-evidence/oom-<event-id>/` retains a manifest, up to two relevant raw
+recordings, their metadata, available summaries and bounded incident
+context. A durable staging intent and same-filesystem hard links protect
+the raw evidence before normal rotation. Retry cleanup preserves that intent
+until the archive commits, including a second interruption during recovery.
+Keep the two newest confirmed incidents, with up to
+256 MiB of additional raw storage and 4 MiB of metadata/context. Ordinary
+age or count rotation does not remove these archives. Decode protected
+recordings only within the existing decoder and headroom limits. The
+`oom_evidence` status reports identity and reconciliation state and archive
+counts; recovered reports identify their archive directory.
+
+If the kernel source is unavailable or termination is unconfirmed, hold
+at most two existing recordings within ordinary retention limits for up
+to 24 hours. Retry reconciliation at bounded idle intervals. A failed
+archive transaction blocks ordinary pruning and new captures; profiling
+may require reload after a storage failure. Evidence from before an
+identity-bearing version cannot be retrospectively certified as a kill.
+
+Release acceptance is documented in `experiments/PEAK_ACCEPTANCE.md` at
+the repository root. Prior-window address reuse must never be mistaken for
+ownership. The protected OOM archive passed a real disposable kernel-OOM
+replay using a captured kernel response and the actual Supervisor client.
+The additional fault recorder described below passed the native production
+Runtime replay for cross-window resident growth after the Memray stop.
+
+The later development round adds an optional **completed fault artifact**
+to the protected OOM archive, with verified checksums, bounded sample
+inventory and a compact execution-context ranking for the interval after
+the last selected Memray safety stop (or the last 60 seconds before the
+kill). This ranking counts sampled faults; it is not an allocation-owner
+ranking or a measure of allocated/resident bytes. Native-only samples
+without Python frames remain explicitly unassigned. The dead-queue disk
+handoff writes and fsyncs each sample before acknowledging removal, is
+resumable after interruption, and releases the source only after verified
+archive commit. Existing archive storage quotas are unchanged. The
+production-source BPF collector is wired into Runtime's existing monitoring
+thread and OOM startup recovery. The matching independent Evidence Custodian
+App must be running before fault sampling can start. The App holds at most
+three crash/counter map pairs, requests no additional Linux capabilities,
+and has no Docker access or network listener. Core registers before enabling
+the events and refreshes custody every 60 seconds. Two preallocated 1,024
+record queues separate live reads from final crash evidence. Minor/major
+fault sampling periods are 128/32; the raw counts are not allocated bytes.
+The initial attachment and subsequent inventory checks limit monitored
+threads to 128 (cooperative sampled limit for inherited threads). CPython
+3.14.10 native x86-64 is the validated backend; unsupported builds fail
+closed, explicitly report degraded coverage, and leave Memray available.
+
+The monitor drains the live queue at most every 15 seconds into a checksummed
+491,520-byte fixed disk ring per session, with one fsync per changed batch.
+The three-session inventory therefore adds at most about 1.41 MiB of ring
+files, plus bounded descriptors and at most two 768 KiB pending handoffs.
+Neither routine rotation nor a live reader consumes the independent crash
+queue. If custody is positively lost, or the host boot changes, recover the
+last durable checkpoint and mark `coverage=checkpoint_only`; the final
+uncheckpointed tail cannot be reconstructed. Temporary transport failures
+commit the confirmed raw archive immediately with pending fault recovery;
+later recovery attaches the completed fault artifact to that same archive
+and atomically advances its manifest without reselecting rolling recordings.
+The fault artifact and manifest-update space are reserved within the existing
+metadata quota. Custody is released only after verified completion, or when
+two newer confirmed incidents supersede the pending archive under the existing
+retention policy. Unconfirmed terminations cannot displace protected recordings.
+Graceful unload closes perf FDs
+but preserves the last evidence until termination reconciliation. The
+existing protected-archive raw and metadata budgets are unchanged.
+
+Native ELF build IDs and offsets are captured at the sampled fault. A
+bounded executable mapping inventory associates exact build IDs with file
+names when verified. Missing Python frames or unmatched build IDs remain
+unassigned; three sampled Python frames are not an exhaustive stack. Minor
+and major faults do not establish net physical page ownership, so combine
+their timestamps with measured RSS/guard evidence and Memray context. Live
+nonfatal incident summaries and archived OOM summaries share the same
+integration, Python library, native build-ID and unknown-context ranking,
+so Python library evidence survives live checkpoint-ring rotation as well.
+The native HAOS OOM replay archived 362 samples, including 331 identifying
+the post-stop integration and library, with zero missing samples; a native
+pthread test also identified libc. Production installation and post-cutover
+observation remain separate from these isolated tests.

@@ -1,0 +1,15 @@
+name: HASS Profiler Evidence Custodian
+version: "0.1.0"
+slug: hass_profiler_custodian
+description: Holds bounded profiler crash-map descriptors independently of Core
+url: https://github.com/ehendrix23/hass-profiler
+arch:
+  - amd64
+startup: system
+boot: auto
+init: false
+map:
+  - type: share
+    read_only: false
+options: {}
+schema: {}
