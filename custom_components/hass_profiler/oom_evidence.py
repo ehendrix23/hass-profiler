@@ -575,7 +575,10 @@ def archive_confirmed_oom(directory, event, selected, *, before_prune=None):
         if context_budget < 0:
             raise ValueError("fault evidence exceeds existing archive metadata budget")
     context = _archive_context(directory, stage, event, budget=context_budget)
+    from .archive_history import history_evidence
+    operation=history_evidence(directory,event)
     profiler._atomic_json(stage/"manifest.json", {**event, "recordings":rows, "recording_bytes":total,
+                                                  "history_operation":operation,
                                                   "context_files":context,**fields})
     _fsync_dir(stage)
     os.rename(stage, dest)

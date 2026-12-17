@@ -55,6 +55,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         raise ConfigEntryNotReady("Native diagnostic storage unavailable") from err
     hass.data[DOMAIN] = runtime
     entry.runtime_data = runtime
+    from .operation_observer import OperationObserver
+    observer = OperationObserver(hass, runtime.directory)
+    hass.data["hass_profiler_operation_observer"] = observer
 
     async def profile_memory(call):
         future = await hass.async_add_executor_job(
@@ -63,9 +66,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         return await asyncio.shield(asyncio.wrap_future(future))
 
     async def status(call):
-        return await hass.async_add_executor_job(runtime.status)
+        current = await hass.async_add_executor_job(runtime.status)
+        current["operation_observer"] = await hass.async_add_executor_job(observer.snapshot)
+        return current
+
+    async def operation_control(call):
+        return await observer.set_enabled(call.data["enabled"])
+
+    async def resume(event):
+        if await hass.async_add_executor_job(observer.marker.is_file):
+            await observer.set_enabled(True, save=False)
 
     async def shutdown(event):
+        await observer.set_enabled(False, save=False)
         await hass.async_add_executor_job(runtime.stop, True)
 
     try:
@@ -80,12 +93,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         async_register_admin_service(
             hass, DOMAIN, "status", status, supports_response=SupportsResponse.ONLY,
         )
+        from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
+        async_register_admin_service(
+            hass, DOMAIN, "set_operation_observer", operation_control,
+            schema=vol.Schema({vol.Required("enabled"): bool}), supports_response=SupportsResponse.ONLY,
+        )
+        if hass.is_running:
+            await resume(None)
+        else:
+            entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, resume))
         entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, shutdown))
         await hass.async_add_executor_job(runtime.start)
     except BaseException:
         await hass.async_add_executor_job(runtime.stop)
         hass.services.async_remove(DOMAIN, "profile_memory")
         hass.services.async_remove(DOMAIN, "status")
+        await observer.set_enabled(False,save=False)
+        hass.services.async_remove(DOMAIN, "set_operation_observer")
+        hass.data.pop("hass_profiler_operation_observer",None)
         hass.data.pop(DOMAIN, None)
         raise
 
@@ -93,6 +118,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Stop monitoring and any owned capture before removing the services."""
     runtime = entry.runtime_data
+    observer = hass.data.pop("hass_profiler_operation_observer")
+    await observer.set_enabled(False,save=False)
+    hass.services.async_remove(DOMAIN,"set_operation_observer")
     await hass.async_add_executor_job(runtime.stop)
     hass.services.async_remove(DOMAIN, "profile_memory")
     hass.services.async_remove(DOMAIN, "status")

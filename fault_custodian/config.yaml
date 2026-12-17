@@ -1,5 +1,5 @@
 name: HASS Profiler Evidence Custodian
-version: "0.1.0"
+version: "0.1.1"
 slug: hass_profiler_custodian
 description: Holds bounded profiler crash-map descriptors independently of Core
 url: https://github.com/ehendrix23/hass-profiler

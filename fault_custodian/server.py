@@ -2,6 +2,7 @@
 No BPF syscalls, target-memory access, network, or Docker API.
 """
 import array
+from history_custody import HistoryCustody
 import hmac
 import fcntl
 import signal
@@ -76,16 +77,19 @@ def credentials(value):
     return session,token
 
 
-def handle(connection,held):
+def handle(connection,held,history):
     fds=[]
     try:
         # Only the lab's same-UID processes may use the private socket.
-        _,uid,_=struct.unpack("=iii",connection.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+        peer,uid,_=struct.unpack("=iii",connection.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
         if uid!=os.geteuid():
             raise PermissionError("peer UID mismatch")
         value,fds=receive(connection)
         session,token=credentials(value)
         action=value.get("action")
+        if action in {"history_register","history_ping","history_release"}:
+            send(connection,history.handle(action,session,token,fds,peer))
+            return
         existing=held.get(session)
         if action=="register":
             ids=map_ids(fds)
@@ -141,15 +145,21 @@ def serve(directory):
                 raise RuntimeError("unsafe stale socket")
             path.unlink()
         held={}
+        history=HistoryCustody(directory)
         with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as server:
-            server.bind(str(path));os.chmod(path,0o600);server.listen(4)
+            server.bind(str(path));os.chmod(path,0o600);server.listen(4);server.settimeout(15)
             try:
                 while True:
-                    connection,_=server.accept()
+                    try:
+                        connection,_=server.accept()
+                    except TimeoutError:
+                        history.sweep()
+                        continue
                     with connection:
                         connection.settimeout(1)
-                        handle(connection,held)
+                        handle(connection,held,history)
             finally:
+                history.stop()
                 for _,fds,_ in held.values():
                     for fd in fds:os.close(fd)
                 path.unlink(missing_ok=True)
