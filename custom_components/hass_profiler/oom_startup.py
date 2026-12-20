@@ -10,6 +10,7 @@ from pathlib import Path
 import time
 
 from . import profiler
+from .stock_attribution import SUBDIR, confirmed_summary
 from .oom_evidence import (MAX_IDENTITY_GAP, MAX_LOG_BYTES, MAX_LOG_LINES, ProcessIdentity,
                            _number, _read_text, archive_confirmed_oom, classify_kernel_oom, confirmed_sessions,
                            local_identity, prune_archives, recover_archive_transactions,
@@ -242,6 +243,10 @@ class OomRecovery:
             if event is None and records is not None:
                 event=classify_kernel_oom(old,old.boot_id,last,end,records)
             if event is not None:
+                if "stock_attribution" not in event:
+                    summary = confirmed_summary(self.directory / SUBDIR, event)
+                    if summary is not None:
+                        event = {**event, "stock_attribution": summary}
                 if self.fault_store is not None:
                     if item.get("fault_archive_pending") and superseded_by_retention(self.directory,event):
                         self.fault_store.retire_superseded(event)

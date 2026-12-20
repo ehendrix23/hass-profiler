@@ -61,6 +61,34 @@ def marker(directory, name, start, end=None, session=None, incident=False, size=
     return raw
 
 
+class StockAttributionArchiveTests(unittest.TestCase):
+    def test_only_kernel_confirmation_commits_provisional_attribution(self):
+        old=identity()
+        # Chronology must use the same boot-wall anchor, not invent a clock step.
+        successor=ProcessIdentity(BOOT,73,int((KILL+10-old.boot_wall)*os.sysconf("SC_CLK_TCK")),
+                                  "pid:[4026532223]","python3",PID+1,OTHER,KILL+20,old.boot_wall)
+        for records in ([],lines()):
+            with self.subTest(confirmed=bool(records)), tempfile.TemporaryDirectory() as tmp:
+                directory=Path(tmp)
+                OomRecovery(directory,old,lambda *_:[]).startup()
+                (directory/"status.json").write_text(json.dumps({"ts":KILL-10,"oom_evidence":{"session_id":old.session_id}}))
+                pending=directory/"stock-attribution"
+                pending.mkdir()
+                (pending/("capture-"+old.session_id+".json")).write_text(json.dumps({
+                    "session_id":old.session_id,"host_pid":old.host_pid,"boot_id":old.boot_id,
+                    "container_id":old.container_id,"boot_wall":old.boot_wall,
+                    "registered_ns":3_601_000_000_000,"through_ns":7_199_000_000_000,
+                    "mapping_gaps":0,"pairs":[[7197,7198,"reserver","toucher",17]],
+                }))
+                OomRecovery(directory,successor,lambda *_:records).startup()
+                found=list((directory/"oom-evidence").glob("oom-*/manifest.json"))
+                self.assertEqual(len(found),int(bool(records)))
+                if found:
+                    saved=json.loads(found[0].read_text())
+                    self.assertEqual(saved["stock_attribution"]["pairs"],[
+                        {"reserver":"reserver","page_toucher":"toucher","samples":17}])
+
+
 class ClassifierTests(unittest.TestCase):
     def test_exact_matching_victim_and_scope(self):
         result = event()

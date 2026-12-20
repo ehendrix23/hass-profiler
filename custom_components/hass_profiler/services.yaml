@@ -20,12 +20,3 @@ profile_memory:
 status:
   name: Diagnostic status
   description: Return native process measurements, freshness, active flags and the last profiling outcome.
-
-set_operation_observer:
-  name: Set History operation observer
-  description: Enable or disable the optional History REST observer.
-  fields:
-    enabled:
-      required: true
-      selector:
-        boolean:

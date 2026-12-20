@@ -1,0 +1,18 @@
+name: HASS Profiler Stock Attribution
+version: "0.1.0"
+slug: hass_profiler_stock_attribution
+description: Bounded allocation and residency evidence for stock Home Assistant Core
+url: https://github.com/ehendrix23/hass-profiler
+arch:
+  - amd64
+startup: initialize
+boot: auto
+init: false
+privileged:
+  - BPF
+  - PERFMON
+map:
+  - type: share
+    read_only: false
+options: {}
+schema: {}

@@ -14,5 +14,5 @@
     "guppy3==3.1.7"
   ],
   "single_config_entry": true,
-  "version": "0.4.5"
+  "version": "0.4.6"
 }

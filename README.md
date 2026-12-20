@@ -1,6 +1,6 @@
 # hass-profiler
 
-## HASS Profiler 0.4.4 candidate — allocation and resident-fault diagnostics
+## HASS Profiler — allocation and resident-fault diagnostics
 
 The 0.4.4 development candidate adds RSS-peak-aligned allocation rankings,
 kernel-confirmed OOM retention and an independent bounded page-fault recorder.
@@ -11,8 +11,7 @@ repository's App store. Missing custody or an unsupported build is explicit
 in the `fault_sampler` status; existing Memray diagnostics remain available.
 No host mounts, new Core privileges, or relaxed Memray safety limits are needed.
 
-This is a local candidate, not a published or deployed release. See the
-component README and `experiments/PEAK_ACCEPTANCE.md` for acceptance receipts,
+See the component README and `experiments/PEAK_ACCEPTANCE.md` for acceptance receipts,
 deployment ordering, sampling limitations, and remaining validation boundaries.
 
 Install **HASS Profiler** as a custom integration using HACS/Marketplace: add this repository (`https://github.com/ehendrix23/hass-profiler`) in the Integration category, download the release, restart Core when required by the integration loader, then add HASS Profiler in Settings > Devices & Services. The existing allocation profiler needs neither a Supervisor App nor Pyscript and reads Linux process/host measurements without Glances or REST polling. The additional 0.4.4 fault recorder requires the matching Evidence Custodian App. For a supervised upgrade, first install and start that App from this repository's App store, then upgrade the integration; preserve existing diagnostic files. Validate identity, `fault_sampler.status=active`, custody registration, durable checkpoint and normal Memray status. For rollback, disable automatic profiling and reinstall the prior integration release before stopping the custodian; retain the protected evidence directories. Do not delete the App while it holds unreconciled crash maps.
@@ -32,6 +31,14 @@ Version 0.4.2 keeps an existing automatic recording open briefly when a replacem
 Version 0.4.1 corrects a production-specific analyzer import failure: the Python 3.14 subprocess already reserved approximately 1 GiB of virtual address space with only about 12 MiB RSS. It now has a bounded 512 MiB additional address-space allowance above a verified startup baseline (maximum 2 GiB baseline), plus a parent-side 384 MiB sampled RSS guard. The prior failed recording is eligible for one recovery attempt with the new analyzer version. The corrected analyzer was verified directly against that preserved production recording without a heap census.
 
 Memray provides rolling native-allocation recording before memory alarms; manual-only Heapy provides an absolute Python heap census and limited root ownership evidence. Raw interrupted recordings survive Core exit and are decoded by a resource-limited subprocess when headroom permits. The previous unreleased 0.3.2 custom traversal was rejected after inadequate live attribution. Memray cannot retrospectively attribute allocations made before a recording window, and neither engine establishes exclusive ownership of all RSS. The Mac tests and the 20-test regression in the official HA 2026.11.3 Linux x86-64/musl container passed; see the integration README and experiments for limits and reproducible tests. Long-running production overhead is not yet established. Upgrade in stages as described above; if the new integration is unstable, disable automatic profiling and reinstall v0.3.1 through Marketplace followed by a Core restart. Keep the existing diagnostic files.
+
+### Optional stock-Core attribution
+
+The [Stock Attribution](startup_attribution/README.md) App is an optional
+companion to the native integration. It adds sampled reservation and
+page-touch context to existing kernel-confirmed OOM archives without a custom
+Core image. It is separate from the Evidence Custodian and from the retired
+History operation observer.
 
 ## Updates
 
