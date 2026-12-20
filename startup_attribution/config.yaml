@@ -1,5 +1,5 @@
 name: HASS Profiler Stock Attribution
-version: "0.1.0"
+version: "0.1.1"
 slug: hass_profiler_stock_attribution
 description: Bounded allocation and residency evidence for stock Home Assistant Core
 url: https://github.com/ehendrix23/hass-profiler
