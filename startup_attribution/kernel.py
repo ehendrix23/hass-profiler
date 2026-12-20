@@ -286,7 +286,7 @@ def enter(target,pending,config,counters,off):
     p.set(4,1)
     helper(p,2)
     p.exit_if(0x15,0,imm=0)
-    counter(p,counters,8)
+    counter(p,counters,16)
     p.immediate64(1,pending,1)
     stack(p,2,KEY)
     helper(p,3)
@@ -323,7 +323,7 @@ def leave(target,pending,queue,counters):
     p.label("done")
     publish_event(p,queue,counters)
     p.label("loss")
-    counter(p,counters,8)
+    counter(p,counters,24)
     return p
 
 
@@ -361,7 +361,7 @@ class Probe:
         try:
             self.queue=self.keep(map_create(22,0,RECORD_SIZE,2048))
             pending=self.keep(map_create(1,8,RECORD_SIZE,512))
-            self.counters=self.keep(map_create(2,4,16,1))
+            self.counters=self.keep(map_create(2,4,32,1))
             config=self.keep(map_create(2,4,24,1))
             pack(config,C.c_uint32(),target.addresses)
             off=dict(zip(OFFSET_KEYS,target.offsets,strict=True))
@@ -383,11 +383,12 @@ class Probe:
         self.maps.append(fd)
         return fd
 
-    def losses(self):
+    def statistics(self) -> tuple[int, int, int, int]:
+        """Issued sequences, rejected queue pushes, and entry/exit pairing losses."""
         key=C.c_uint32()
-        val=C.create_string_buffer(16)
+        val=C.create_string_buffer(32)
         bpf(1,bytearray(struct.pack("=I4xQQQ",self.counters,C.addressof(key),C.addressof(val),0)))
-        return struct.unpack("=QQ",val.raw)[1]
+        return struct.unpack("=4Q",val.raw)
 
     def drain(self):
         data=C.create_string_buffer(RECORD_SIZE)

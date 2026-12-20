@@ -26,6 +26,21 @@ OOM archive. Only the integration's existing positive kernel OOM
 confirmation can include a matching provisional report in a permanent
 archive. A manual kill does not result in a protected archive.
 
+## Mapping coverage
+
+The collector checks delivery completeness by sequence number and applies
+complete events in kernel timestamp order. A brief cross-CPU reorder does
+not clear ownership. If delivery cannot be verified within the existing
+bounded handoff, or a kernel loss or late mapping is detected, the collector
+clears uncertain ownership and retains independent page-touch counts.
+New, verified mappings can establish ownership again.
+
+Capture JSON keeps the existing `mapping_gaps` total and records
+`mapping_gap_reasons` and `kernel_event_losses` separately. The latter
+distinguishes rejected queue pushes from syscall entry/exit pairing errors.
+A single reset can cover many dropped records; none of these counters are
+bytes. The Core integration and kernel-confirmed archive contract are unchanged.
+
 ## Release validation
 
 The x86-64 HAOS lab used unmodified Home Assistant Core 2026.12.2 and

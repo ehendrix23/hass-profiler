@@ -34,12 +34,6 @@ class AttributionTest(unittest.TestCase):
         self.ledger.add(9002, 3_000_000_120, 4, 0x10000000, 0, 0, 0, 0, ("/config/custom_components/touch/task.py",))
         self.assertEqual(self.ledger.snapshot(self.session, 3_000_000_150)["pairs"][-1][2:], [None, "touch", 1])
 
-    def test_gap_requires_unknown_reserver(self):
-        self.ledger.add(1, 10, 1, 0x10000000, 32 << 20, 0, 0, 0x20, ("/config/custom_components/old/task.py",))
-        self.ledger.add(3, 12, 4, 0x10000000, 0, 0, 0, 0, ("/config/custom_components/touch/task.py",))
-        row = self.ledger.snapshot(self.session, 20)["pairs"][0]
-        self.assertEqual(row[2:], [None, "touch", 1])
-
     def test_only_confirmed_exact_session_and_matching_event_time(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

@@ -24,24 +24,32 @@ def integration_owner(frames):
 
 
 class Ledger:
-    """Ordered, bounded ownership; a lost mapping invalidates older ownership."""
+    """Bounded ownership from a stream already validated and ordered by the collector."""
 
     def __init__(self, page_size=4096):
         self.page_size = page_size
         self.ranges = []
         self.starts = []
-        self.last_seq = 0
-        self.last_stamp = -1
-        self.gaps = 0
+        self.gap_reasons: Counter[str] = Counter()
         self.buckets = {}
 
     def end(self, base, length):
         return base + (length + self.page_size - 1) // self.page_size * self.page_size
 
-    def invalidate(self):
+    def invalidate(self, reason: str) -> bool:
         self.starts.clear()
         self.ranges.clear()
-        self.gaps += 1
+        self.gap_reasons[reason] += 1
+        # A missing or late map could have changed a previously reported owner.
+        # Keep independent touch evidence, but do not archive uncertain pairs.
+        named = False
+        for second, counts in self.buckets.items():
+            touch_only: Counter[tuple[None, str]] = Counter()
+            for (owner, toucher), count in counts.items():
+                named |= owner is not None
+                touch_only[None, toucher] += count
+            self.buckets[second] = touch_only
+        return named
 
     def cut(self, low, high):
         if not self.starts:
@@ -61,10 +69,7 @@ class Ledger:
             self.starts[index:index + 1] = [item[0] for item in tails]
             index += len(tails)
 
-    def add(self, seq, stamp, kind, address, length, new_address, new_length, flags, frames):
-        if seq != self.last_seq + 1 or stamp < self.last_stamp:
-            self.invalidate()
-        self.last_seq, self.last_stamp = seq, max(stamp, self.last_stamp)
+    def add(self, _sequence, stamp, kind, address, length, new_address, new_length, flags, frames):
         if kind == 1 and length:
             high = self.end(address, length)
             self.cut(address, high)
@@ -90,9 +95,9 @@ class Ledger:
             if len(self.buckets) > BUCKET_LIMIT:
                 self.buckets.pop(min(self.buckets))
         elif kind == 5:
-            self.invalidate()
+            self.invalidate("kernel_invalidation")
         if len(self.ranges) > RANGE_LIMIT:
-            self.invalidate()
+            self.invalidate("range_limit")
 
     def snapshot(self, session, now):
         rows = []
@@ -103,5 +108,6 @@ class Ledger:
         return {"session_id": session.session_id, "boot_id": session.boot_id,
                 "container_id": session.container_id, "host_pid": session.host_pid,
                 "boot_wall": session.boot_wall, "registered_ns": session.registered_ns,
-                "through_ns": now, "mapping_gaps": self.gaps, "tracked_ranges": len(self.ranges),
+                "through_ns": now, "mapping_gaps": sum(self.gap_reasons.values()),
+                "mapping_gap_reasons": dict(self.gap_reasons), "tracked_ranges": len(self.ranges),
                 "pairs": rows}

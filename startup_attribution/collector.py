@@ -1,7 +1,6 @@
 """Optional Supervisor app: bounded provisional evidence, not OOM authority."""
 from __future__ import annotations
 
-from collections import deque
 import logging
 import os
 from pathlib import Path
@@ -22,6 +21,8 @@ HISTORY_LIMIT = 4096
 HANDOFF_NS = 60_000_000
 POLL_SECONDS = .2
 SNAPSHOT_SECONDS = 1.0
+KERNEL_LOSS_NAMES = ("queue_rejected", "entry_pair_failed", "exit_pair_failed")
+Event = tuple[int, int, int, int, int, int, int, int, tuple[str, ...]]
 
 
 def boot_now():
@@ -44,34 +45,87 @@ class Active:
         self.target = target
         self.probe = Probe(target)
         self.ledger = Ledger()
-        self.queue = deque()
-        self.last_loss = 0
+        self.queue: list[Event] = []
+        self.received: set[int] = set()
+        self.frontier = 0
+        self.through = 0
+        self.discard_sequence = 0
+        self.discard_stamp = 0
+        self.gap_since: int | None = None
+        self.kernel_losses = (0, 0, 0)
         self.last_file = 0.0
 
-    def record(self, *, final=False):
-        rows = self.probe.drain()
-        lost = self.probe.losses()
-        if lost != self.last_loss:
-            self.ledger.invalidate()
-            self.queue.clear()
-            # A poll cannot say where a concurrently dropped event fell.
-            # Therefore discard this entire batch, not just its old prefix.
-            rows.clear()
-            self.last_loss = lost
-        if len(self.queue) + len(rows) > HISTORY_LIMIT:
-            self.ledger.invalidate()
-            self.queue.clear()
-        else:
-            self.queue.extend(rows)
-        now = boot_now()
+    def _reset(self, reason: str, issued: int) -> None:
+        if self.ledger.invalidate(reason):
+            # Supersede potentially stale named evidence before the normal tick.
+            self.last_file = float("-inf")
+        self.queue.clear()
+        self.received.clear()
+        # Acknowledging the whole ambiguous epoch prevents a later sequence
+        # jump from counting the same loss a second time.
+        self.frontier = self.discard_sequence = issued
+        self.discard_stamp = boot_now()
+        self.gap_since = None
+
+    def _consume(
+        self, rows: list[Event], *, issued: int, fence: int, now: int, final: bool,
+    ) -> None:
+        previous_frontier = self.frontier
+        for row in rows:
+            seq, stamp = row[:2]
+            if seq <= self.discard_sequence:
+                continue  # A producer from a discarded epoch finished late.
+            if seq <= self.frontier or seq in self.received:
+                self._reset("duplicate_sequence", issued)
+                return
+            self.received.add(seq)
+            while self.frontier + 1 in self.received:
+                self.frontier += 1
+                self.received.remove(self.frontier)
+            if stamp > self.discard_stamp:
+                if stamp <= self.through:
+                    self._reset("late_timestamp", issued)
+                    return
+                self.queue.append(row)
+            if max(len(self.queue), len(self.received)) > HISTORY_LIMIT:
+                self._reset("history_limit", issued)
+                return
+
+        # Completeness is by sequence, but mapping and touch chronology is
+        # by time. Neither order can be used to validate the other on SMP.
+        if self.frontier < fence or self.received:
+            if self.gap_since is None or self.frontier != previous_frontier:
+                self.gap_since = now
+            if final or now - self.gap_since >= HANDOFF_NS:
+                self._reset("missing_sequence", issued)
+            return
+        self.gap_since = None
         cutoff = now if final else now - HANDOFF_NS
+        if cutoff <= self.through:
+            return
         ready = [row for row in self.queue if row[1] <= cutoff]
-        self.queue = deque(row for row in self.queue if row[1] > cutoff)
+        self.queue = [row for row in self.queue if row[1] > cutoff]
         for row in sorted(ready, key=lambda event: (event[1], event[0])):
             self.ledger.add(*row)
+        self.through = cutoff
+
+    def record(self, *, final: bool = False) -> None:
+        now = boot_now()
+        fence, *_ = self.probe.statistics()
+        rows = self.probe.drain()
+        issued, rejected, entry, exit_ = self.probe.statistics()
+        losses = (rejected, entry, exit_)
+        if losses != self.kernel_losses:
+            # A poll cannot place a dropped kernel event inside the batch.
+            self._reset("kernel_loss", issued)
+            self.kernel_losses = losses
+        else:
+            self._consume(rows, issued=issued, fence=fence, now=now, final=final)
         tick = time.monotonic()
         if final or tick - self.last_file >= SNAPSHOT_SECONDS:
-            write_snapshot(self.path, self.ledger.snapshot(self.target, cutoff))
+            snapshot = self.ledger.snapshot(self.target, self.through)
+            snapshot["kernel_event_losses"] = dict(zip(KERNEL_LOSS_NAMES, self.kernel_losses, strict=True))
+            write_snapshot(self.path, snapshot)
             self.last_file = tick
 
     def close(self):
