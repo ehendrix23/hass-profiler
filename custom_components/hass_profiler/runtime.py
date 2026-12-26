@@ -16,7 +16,7 @@ from . import profiler
 from .telemetry import LinuxSampler
 
 LOG = logging.getLogger(__name__)
-VERSION = "0.4.5"
+VERSION = "0.4.7"
 GROWTH_FLAGS = {"rapid_60s", "rapid_5min", "rising_high_core"}
 REPORT_NAME = re.compile(r"core-profile-[0-9]{1,24}\.json")
 RATE_WINDOW = 300
@@ -32,6 +32,7 @@ INCIDENT_FLAGS = GROWTH_FLAGS | {"absolute_core", "critical_available", "critica
 @dataclass(frozen=True, slots=True)
 class Settings:
     automatic_memory_profiling: bool = True
+    websocket_metadata: bool = False
     profile_seconds: int = 15
     rapid_mib: int = 150
     rapid_5min_mib: int = 300
@@ -43,6 +44,8 @@ class Settings:
         limits = (("profile_seconds", 5, 60), ("rapid_mib", 20, 1000),
                   ("rapid_5min_mib", 50, 2000), ("rising_high_mib", 500, 16000),
                   ("absolute_mib", 500, 16000), ("cooldown_seconds", 60, 3600))
+        if type(self.websocket_metadata) is not bool:
+            raise ValueError("invalid WebSocket metadata option")
         if type(self.automatic_memory_profiling) is not bool:
             raise ValueError("invalid automatic profiling option")
         for name, minimum, maximum in limits:

@@ -6,6 +6,7 @@
         "description": "Monitor the current Core process directly. Memory values are RSS plus process swap, not container working set. Automatic recording starts before memory alarms, uses rolling 60-second windows, and stops on headroom or storage limits. Heap analysis is manual-only. Disable automatic profiling during a migration until the old profiler is stopped.",
         "data": {
           "automatic_memory_profiling": "Enable automatic pre-trigger Memray recording",
+          "websocket_metadata": "Enable bounded WebSocket message metadata (diagnostics)",
           "profile_seconds": "Manual capture duration (seconds)",
           "rapid_mib": "Growth threshold in 60 seconds (MiB)",
           "rapid_5min_mib": "Growth threshold in 5 minutes (MiB)",
@@ -28,6 +29,7 @@
         "title": "HASS Profiler options",
         "data": {
           "automatic_memory_profiling": "Enable automatic pre-trigger Memray recording",
+          "websocket_metadata": "Enable bounded WebSocket message metadata (diagnostics)",
           "profile_seconds": "Manual capture duration (seconds)",
           "rapid_mib": "Growth threshold in 60 seconds (MiB)",
           "rapid_5min_mib": "Growth threshold in 5 minutes (MiB)",

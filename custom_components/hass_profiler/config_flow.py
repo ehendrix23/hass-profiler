@@ -16,6 +16,7 @@ def schema(values: dict) -> vol.Schema:
     defaults = {**asdict(Settings()), **values}
     return vol.Schema({
         vol.Required("automatic_memory_profiling", default=defaults["automatic_memory_profiling"]): bool,
+        vol.Required("websocket_metadata", default=defaults["websocket_metadata"]): bool,
         vol.Required("profile_seconds", default=defaults["profile_seconds"]): vol.All(int, vol.Range(min=5, max=60)),
         vol.Required("rapid_mib", default=defaults["rapid_mib"]): vol.All(int, vol.Range(min=20, max=1000)),
         vol.Required("rapid_5min_mib", default=defaults["rapid_5min_mib"]): vol.All(int, vol.Range(min=50, max=2000)),

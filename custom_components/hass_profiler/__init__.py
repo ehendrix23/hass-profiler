@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -14,6 +15,7 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
 DOMAIN = "hass_profiler"
+_LOGGER = logging.getLogger(__name__)
 
 
 def _create_runtime(config_path: str, settings: Settings, root_provider=None, oom_context=None) -> Runtime:
@@ -57,6 +59,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         raise ConfigEntryNotReady("Native diagnostic storage unavailable") from err
     hass.data[DOMAIN] = runtime
     entry.runtime_data = runtime
+    runtime.websocket_observer = None
+    runtime.websocket_observer_error = None
+
+    async def stop_websocket():
+        observer = runtime.websocket_observer
+        if observer is not None:
+            runtime.websocket_observer = None
+            observer.uninstall()
+            await hass.async_add_executor_job(observer.sink.close)
+
 
     async def profile_memory(call):
         future = await hass.async_add_executor_job(
@@ -68,9 +80,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         from .stock_attribution import status_for
         current = await hass.async_add_executor_job(runtime.status)
         current["stock_attribution"] = await hass.async_add_executor_job(status_for, runtime.directory)
+        observer = runtime.websocket_observer
+        current["websocket_metadata"] = {"enabled": observer is not None, "error": runtime.websocket_observer_error,
+                                        "observed_connections":len(observer.connections) if observer else 0,
+                                        "dropped_records":observer.sink.dropped if observer else 0,
+                                        "write_failures":observer.sink.failed if observer else 0}
         return current
 
     async def shutdown(event):
+        await stop_websocket()
         from .stock_attribution import withdraw
         if runtime.oom_recovery is not None:
             await hass.async_add_executor_job(withdraw, runtime.directory, runtime.oom_recovery.identity)
@@ -90,7 +108,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         )
         entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, shutdown))
         await hass.async_add_executor_job(runtime.start)
+        if settings.websocket_metadata:
+            from .websocket_observer import Observer
+            observer = None
+            try:
+                observer = Observer(runtime.directory / "websocket-metadata.ndjson")
+                observer.install()
+            except Exception as err:
+                if observer is not None:
+                    observer.uninstall()
+                    await hass.async_add_executor_job(observer.sink.close)
+                runtime.websocket_observer_error = type(err).__name__
+                _LOGGER.warning("WebSocket metadata unavailable; ordinary profiler remains active")
+            else:
+                runtime.websocket_observer = observer
     except BaseException:
+        await stop_websocket()
         await hass.async_add_executor_job(runtime.stop)
         hass.services.async_remove(DOMAIN, "profile_memory")
         hass.services.async_remove(DOMAIN, "status")
@@ -101,6 +134,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Stop monitoring and any owned capture before removing the services."""
     runtime = entry.runtime_data
+    observer = runtime.websocket_observer
+    if observer is not None:
+        runtime.websocket_observer = None
+        observer.uninstall()
+        await hass.async_add_executor_job(observer.sink.close)
     from .stock_attribution import withdraw
     if runtime.oom_recovery is not None:
         await hass.async_add_executor_job(withdraw, runtime.directory, runtime.oom_recovery.identity)
